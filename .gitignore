@@ -1,0 +1,8 @@
+/target
+test_snapshots/
+__pycache__/
+*.py[cod]
+*.env
+*.key
+*.pem
+.DS_Store
