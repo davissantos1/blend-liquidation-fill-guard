@@ -1,0 +1,52 @@
+{
+  "meta": {
+    "rpc": "https://rpc.lightsail.network",
+    "pools": [
+      "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD",
+      "CC4HHXPKR3FIXUQEC53MAK2IVWD6APAEBBXP5XCIW5FISN6PQOAC6UXG",
+      "CCCCIQSDILITHMM7PBSLVDT5MISSY7R26MNZXCX4H7J5JQ5FPIYOGYFS",
+      "CDMAVJPFXPADND3YRL4BSM3AKZWCTFMX27GLLXCML3PD62HEQS5FPVAI"
+    ],
+    "start_ledger": 66032441,
+    "end_ledger": 66152800,
+    "network_verified": true,
+    "clamped": false,
+    "end_clamped": false,
+    "complete": true,
+    "incomplete_reasons": [],
+    "oldest_ledger_at_start": 66031842,
+    "oldest_ledger_seen_while_paging": 66031843,
+    "auction_types": [
+      0
+    ],
+    "events_fetched": 0,
+    "duplicates_dropped": 0,
+    "events_skipped": 0,
+    "anomalies": 0,
+    "failed_call_events": 0,
+    "pages": 14,
+    "rpc_calls": 16,
+    "generated_at": "2026-12-23T19:50:32Z"
+  },
+  "summary": {
+    "auction_instances_seen": 0,
+    "auctions_created_in_window": 0,
+    "auctions_created_in_window_never_filled": 0,
+    "auctions_with_1plus_fill": 0,
+    "auctions_with_1plus_fill_created_before_window": 0,
+    "fills": 0,
+    "partial_fills": 0,
+    "auctions_with_2plus_fills": 0,
+    "auctions_with_2plus_distinct_fillers": 0,
+    "auctions_with_2plus_fillers_same_ledger": 0,
+    "share_of_filled_with_2plus_fills": null,
+    "share_of_filled_with_2plus_distinct_fillers": null,
+    "share_of_filled_with_2plus_fillers_same_ledger": null,
+    "median_ledgers_first_to_second_fill": null,
+    "median_ledgers_auction_start_to_first_fill": null,
+    "distinct_fillers": 0,
+    "lot_total_raw_by_asset": {},
+    "bid_total_raw_by_asset": {}
+  },
+  "auctions": []
+}

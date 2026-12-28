@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blend Liquidation Fill Guard — executed replay</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --ink: #e6edf3;
+    --muted: #9da7b3;
+    --line: #30363d;
+    --accent: #58a6ff;
+    --good: #3fb950;
+    --bad: #f85149;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa;
+      --panel: #ffffff;
+      --ink: #1f2328;
+      --muted: #57606a;
+      --line: #d0d7de;
+      --accent: #0969da;
+      --good: #1a7f37;
+      --bad: #cf222e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2.5rem 1.25rem 4rem;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .4rem; letter-spacing: -.02em; }
+  h2 { font-size: 1.15rem; margin: 2.2rem 0 .7rem; }
+  p { margin: .6rem 0; }
+  .lede { color: var(--muted); font-size: 1.02rem; margin-bottom: 1.6rem; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 1rem 1.15rem;
+    margin: 1rem 0;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: .93rem; }
+  th, td { text-align: left; padding: .55rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: 0; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { font-size: .9em; background: color-mix(in srgb, var(--line) 45%, transparent); padding: .1em .35em; border-radius: 4px; }
+  pre {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: .9rem 1rem;
+    overflow-x: auto;
+    font-size: .86rem;
+    line-height: 1.5;
+  }
+  pre code { background: none; padding: 0; }
+  .ok { color: var(--good); font-weight: 600; }
+  .no { color: var(--bad); font-weight: 600; }
+  .tag { display: inline-block; font-size: .75rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: .15rem .6rem; margin-bottom: .9rem; }
+  .muted { color: var(--muted); font-size: .9rem; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  ul { padding-left: 1.2rem; }
+  li { margin: .3rem 0; }
+  footer { margin-top: 2.5rem; color: var(--muted); font-size: .85rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<main>
+  <span class="tag">Stellar Hacks: Full Orbit — blend_fill_guard</span>
+  <h1>Blend Liquidation Fill Guard</h1>
+  <p class="lede">One atomic guard around Blend V2 user-liquidation fills: the same permissionless
+  <code>submit(FillUserLiquidationAuction)</code> call, checked against the auction block and the
+  per-reserve collateral/liability deltas before it can land.</p>
+
+  <h2>The gap</h2>
+  <p>Blend V2's <code>fill()</code> accepts only <code>percent_filled</code> (1–100). It has no
+  expected auction block and no minimum collateral or maximum liability delta. A keeper can
+  simulate a fill, sign it, and broadcast it — but a competing keeper may fill part of the same
+  auction first. The unchanged transaction still succeeds, against a smaller remaining lot and a
+  different collateral/liability mix, and nothing in the pool reverts it.</p>
+
+  <h2>What the guard enforces</h2>
+  <div class="card">
+    <ul>
+      <li><code>operator.require_auth()</code>, propagated into the nested pool call.</li>
+      <li><code>1 &lt;= fill_percent &lt;= 100</code> and <code>ledger.sequence() &lt;= max_ledger</code>.</li>
+      <li><code>pool.get_auction(0, borrower).block == expected_auction_block</code>.</li>
+      <li>For every reserve: <code>min_C &lt;= Δcollateral &lt;= max_C</code>,
+          <code>min_L &lt;= Δliability &lt;= max_L</code>, and unchanged supply.</li>
+    </ul>
+  </div>
+  <p>Any violation panics with a typed <code>GuardError</code> and reverts the whole invocation.
+  The guard is a wrapper: it needs no Blend upgrade and no pool migration.</p>
+
+  <h2>Executed replay (offline, pinned official pool WASM)</h2>
+  <p>The following table is the printed output of
+  <code>cargo test --workspace --offline executed_guard_vs_unguarded -- --nocapture</code>. The test
+  runs the guard against the pinned official <code>pool_v2.0.0.wasm</code> in the Soroban test VM.
+  It is an executed replay, not an on-chain transaction.</p>
+  <div class="card">
+    <table>
+      <thead><tr><th>Step</th><th>Collateral</th><th>Debt</th><th>Outcome</th></tr></thead>
+      <tbody>
+        <tr><td>Pre-frontrun simulation, <code>block_dif=110</code>, 20%</td><td>+110.0</td><td>+100.0</td><td class="muted">expected envelope</td></tr>
+        <tr><td>Guarded fill, <code>block_dif=110</code>, 20%</td><td>+110.0</td><td>+100.0</td><td class="ok">lands inside bounds</td></tr>
+        <tr><td>Competing fill, <code>block_dif=112</code>, 60%</td><td>+268.8</td><td>+240.0</td><td class="muted">direct on Blend</td></tr>
+        <tr><td>Unguarded 20% arriving at <code>block_dif=112</code></td><td>+35.84</td><td>+32.0</td><td class="no">lands — 67.4% less collateral, 68.0% less debt</td></tr>
+        <tr><td>Guarded 20% arriving at <code>block_dif=112</code></td><td>—</td><td>—</td><td class="ok">reverts <code>Error(Contract, #5)</code>; state unchanged</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="muted">The percentages are specific to this seeded auction (1,000 collateral shares /
+  500 debt shares) and the 110 → 112 block gap. They are not a general performance claim.</p>
+
+  <h2>Live Testnet sequence</h2>
+  <p>A self-deployed Testnet pool runs the pinned official <code>pool_v2.0.0.wasm</code> (not the
+  production Blend pool; the auction was seeded by the operator). The guard is deployed on Testnet
+  and its WASM is byte-identical to the local build (6,664 bytes,
+  <code>sha256=998dc91b…</code>).</p>
+  <div class="card">
+    <table>
+      <thead><tr><th>Step</th><th>Transaction</th></tr></thead>
+      <tbody>
+        <tr><td>Auction created (<code>block=6270209</code>, 1,000 / 500 shares)</td><td><a href="https://stellar.expert/explorer/testnet/tx/1d6f96c7da3c03e62b5c8d25671110c3405b89cdc6efd943e77eec826e034336">1d6f96c7…</a></td></tr>
+        <tr><td>Guarded fill succeeds (+110.0 collateral, +100.0 debt)</td><td><a href="https://stellar.expert/explorer/testnet/tx/39ee23c643b260b498ea5010e5d93344228d9aca0db28f592242ecbde5901fa1">39ee23c6…</a></td></tr>
+        <tr><td>Competing 60% fill directly on Blend (+268.8, +240.0)</td><td><a href="https://stellar.expert/explorer/testnet/tx/0a27364b18d010ed86457450e0df6e39f4724a631dcdbd15bdae770552d5decd">0a27364b…</a></td></tr>
+        <tr><td>Next guarded fill rejected with <code>Error(Contract, #5)</code></td><td class="muted">RPC simulation (<code>--send=no</code>), no on-chain TX</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Verify offline</h2>
+<pre><code>stellar contract build                    # build first: the tests load the built WASM
+cargo test --workspace --offline          # 19 invariant tests, no network
+python3 scripts/mutation_check.py         # 19/19 mutants killed, source hash restored
+PYTHONPATH=. python3 -m unittest fillguard_cli/test_fillguard.py -v   # 20 CLI tests</code></pre>
+
+  <h2>Contract</h2>
+  <div class="card">
+    <p><strong>Testnet contract:</strong>
+    <a href="https://lab.stellar.org/r/testnet/contract/CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD">CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD</a></p>
+    <p><strong>WASM upload TX:</strong>
+    <a href="https://stellar.expert/explorer/testnet/tx/a8266e036049ba90dcde266a783ee02904627aa68cfe9778215f3779d3c4079a">a8266e03…</a>
+    &nbsp;·&nbsp; <strong>Deploy TX:</strong>
+    <a href="https://stellar.expert/explorer/testnet/tx/2a4be54ad4c142466092072233083937079c319136fdf6ed828f4041c5588609">2a4be54a…</a></p>
+  </div>
+
+  <h2>Limits</h2>
+  <ul>
+    <li>No third-party security audit and no mainnet deployment.</li>
+    <li>No external users; the Testnet pool is self-deployed and runs the pinned official Blend WASM.</li>
+    <li>The replay is an executed test-VM result against the pinned pool WASM, not a production
+        incident or an on-chain measurement.</li>
+    <li>The guard protects the keeper's own envelope. It does not make the auction fairer for other
+        participants and does not prevent the competing fill itself.</li>
+  </ul>
+
+  <footer>
+    Static page, no external scripts, fonts or images. Links point to public Testnet explorers.
+    Source, tests and deployment record are in the project repository.
+  </footer>
+</main>
+</body>
+</html>

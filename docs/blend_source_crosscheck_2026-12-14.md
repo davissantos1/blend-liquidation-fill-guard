@@ -1,8 +1,5 @@
 # Blend V2 source cross-check — `blend_fill_guard` (2026-12-14)
 
-construtor: Operador (OpenCode)
-revisor: Muse
-
 Read-only cross-check of the three upstream facts the guard hard-codes, against the
 exact Blend release the tests import as a fixture.
 
@@ -93,11 +90,12 @@ if block_dif > 200 {
 | 400 | 100% | 0% | full lot, zero bid → liability delta exactly 0 (asserted as `[0, 0]`) |
 | 401 | 100% | 0% | same as 400; the guard must not reject a fill the pool still honours |
 
-The test's liability bound for `block_dif` `400`/`401` is therefore the tight `[0, 0]`
-(round-4 N01 tightening), not the earlier wide `[0, max]`: the pool transfers no bid
-assets, so the liability delta is exactly zero and the supply map is untouched. Rows
-below `400` keep the wide bound and must show a strictly positive delta. The guard adds no `block_dif` limit of
-its own; it only requires `expected_auction_block` to match the live auction block.
+The test's liability bound for `block_dif` `400`/`401` is therefore the tight `[0, 0]`,
+not the earlier wide `[0, max]`: at `block_dif >= 400` the upstream `bid_modifier`
+becomes zero, so the pool transfers no bid assets and the liability delta is exactly
+zero while the supply map is untouched. Rows below `400` keep the wide bound and must
+show a strictly positive delta. The guard adds no `block_dif` limit of its own; it only
+requires `expected_auction_block` to match the live auction block.
 
 ## Residual risk
 

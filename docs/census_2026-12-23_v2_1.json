@@ -1,0 +1,77 @@
+{
+  "meta": {
+    "rpc": "https://rpc.lightsail.network",
+    "pools": [
+      "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO"
+    ],
+    "start_ledger": 66032441,
+    "end_ledger": 66152800,
+    "network_verified": true,
+    "clamped": false,
+    "end_clamped": false,
+    "complete": true,
+    "incomplete_reasons": [],
+    "oldest_ledger_at_start": 66031843,
+    "oldest_ledger_seen_while_paging": 66031845,
+    "auction_types": [
+      0
+    ],
+    "events_fetched": 36,
+    "duplicates_dropped": 0,
+    "events_skipped": 0,
+    "anomalies": 0,
+    "failed_call_events": 0,
+    "pages": 14,
+    "rpc_calls": 16,
+    "generated_at": "2026-12-23T19:50:41Z"
+  },
+  "summary": {
+    "auction_instances_seen": 1,
+    "auctions_created_in_window": 1,
+    "auctions_created_in_window_never_filled": 0,
+    "auctions_with_1plus_fill": 1,
+    "auctions_with_1plus_fill_created_before_window": 0,
+    "fills": 1,
+    "partial_fills": 0,
+    "auctions_with_2plus_fills": 0,
+    "auctions_with_2plus_distinct_fillers": 0,
+    "auctions_with_2plus_fillers_same_ledger": 0,
+    "share_of_filled_with_2plus_fills": 0.0,
+    "share_of_filled_with_2plus_distinct_fillers": 0.0,
+    "share_of_filled_with_2plus_fillers_same_ledger": 0.0,
+    "median_ledgers_first_to_second_fill": null,
+    "median_ledgers_auction_start_to_first_fill": 192,
+    "distinct_fillers": 1,
+    "lot_total_raw_by_asset": {
+      "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75": 50992302
+    },
+    "bid_total_raw_by_asset": {
+      "CDTKPWPLOURQA2SGTKTUQOWRCBZEORB4BWBOMJ3D3ZTQQSGE5F6JBQLV": 47964999
+    }
+  },
+  "auctions": [
+    {
+      "pool": "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO",
+      "auction_type": 0,
+      "user": "GCYSGRXUID6P5DVVQ2WX4R5XGBWTENY3YLGQIYAWDF6TKQ3XI33PCMAL",
+      "start_block": 66097435,
+      "creation_seen": true,
+      "created_ledger": 66097434,
+      "fills": [
+        {
+          "ledger": 66097627,
+          "filler": "CD5D72H4BGH5UNXUOPGCTK4WK5OJFJIK5UQLE4L3JLAPRUQYOACNFAVG",
+          "percent": 100,
+          "bid": {
+            "CDTKPWPLOURQA2SGTKTUQOWRCBZEORB4BWBOMJ3D3ZTQQSGE5F6JBQLV": 47964999
+          },
+          "lot": {
+            "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75": 50992302
+          },
+          "tx": "2dc1e18f46a12adb0e1beb0944ff97f52713c0a0a0659fc774c2e1aa385af17f"
+        }
+      ],
+      "end": "full_fill"
+    }
+  ]
+}

@@ -1,0 +1,2185 @@
+diff --git a/db/init_db.sql b/db/init_db.sql
+index 8a1fc4a..4243edf 100644
+--- a/db/init_db.sql
++++ b/db/init_db.sql
+@@ -61,3 +61,25 @@ CREATE TABLE IF NOT EXISTS filled_auctions (
+ );
+ CREATE INDEX IF NOT EXISTS idx_filler ON filled_auctions(filler);
+ 
++
++-- Fills sent through the fill guard. est_* are the bot's pre-trade estimate, not executed amounts;
++-- reconciliation compares the positions returned by guarded_fill with the simulation. A row is written
++-- as pending_send before broadcast; send_outcome_unknown blocks new fills for that pool/user until the
++-- hash is resolved on chain; send_failed means proven not applied.
++CREATE TABLE IF NOT EXISTS guarded_fills (
++    tx_hash TEXT PRIMARY KEY,
++    pool_id TEXT NOT NULL,
++    filler TEXT NOT NULL,
++    user_id TEXT NOT NULL,
++    auction_type INTEGER NOT NULL,
++    fill_block INTEGER NOT NULL,
++    timestamp INTEGER NOT NULL,
++    reconciliation TEXT NOT NULL CHECK (reconciliation IN ('consistent_with_simulation', 'differs', 'indeterminate',
++        'pending_send', 'send_outcome_unknown', 'send_failed')),
++    detail TEXT,
++    planned_deltas JSON NOT NULL,
++    observed_deltas JSON,
++    est_bid_total REAL NOT NULL,
++    est_lot_total REAL NOT NULL,
++    est_profit REAL NOT NULL
++);
+diff --git a/package-lock.json b/package-lock.json
+index ea46fe9..25fcac2 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1182,9 +1182,9 @@
+       "license": "MIT"
+     },
+     "node_modules/axios": {
+-      "version": "1.20.0",
+-      "resolved": "https://registry.npmjs.org/axios/-/axios-1.20.0.tgz",
+-      "integrity": "sha512-r8aOh8j9cGKpgQAqpzrUHnSIc6a59Y3Xf/cv8sy1DrHCkZHzQGEuoq1tARk6qSyDdtQGSDgpb9kFlruzPvrgwg==",
++      "version": "1.21.0",
++      "resolved": "https://registry.npmjs.org/axios/-/axios-1.21.0.tgz",
++      "integrity": "sha512-YCzXMB53Q9PZBsh7yN7wtapit4WepwcHS2fP8QhGsBxSz5YtgYobV7GGlWlAJi+RxfU77GQTQi2DSLUma42EYA==",
+       "license": "MIT",
+       "dependencies": {
+         "follow-redirects": "^1.16.0",
+diff --git a/package.json b/package.json
+index d78d19a..fd1f405 100644
+--- a/package.json
++++ b/package.json
+@@ -30,5 +30,8 @@
+     "better-sqlite3": "^12.4.1",
+     "winston": "^3.18.3",
+     "winston-daily-rotate-file": "^5.0.0"
++  },
++  "overrides": {
++    "axios": "1.21.0"
+   }
+ }
+diff --git a/src/bidder_submitter.ts b/src/bidder_submitter.ts
+index 8a24c0e..b6c793a 100644
+--- a/src/bidder_submitter.ts
++++ b/src/bidder_submitter.ts
+@@ -1,5 +1,5 @@
+-import { FixedMath, PoolContractV2, ScaledAuction } from '@blend-capital/blend-sdk';
+-import { rpc, scValToNative } from '@stellar/stellar-sdk';
++import { FixedMath, PoolContractV2, Positions, ScaledAuction } from '@blend-capital/blend-sdk';
++import { rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+ import { calculateAuctionFill } from './auction.js';
+ import { getFillerAvailableBalances, managePositions } from './filler.js';
+ import { APP_CONFIG } from './utils/config.js';
+@@ -14,6 +14,23 @@ import {
+ import { SorobanHelper } from './utils/soroban_helper.js';
+ import { SubmissionQueue } from './utils/submission_queue.js';
+ import { InterestFillerContract } from './utils/interest_filler.js';
++import {
++  isDefinitiveSendFailure,
++  isSendOutcomeUnknown,
++  sanitizeTransportMessage,
++} from './utils/send_outcome.js';
++import { GuardedFillEntry } from './utils/db.js';
++import {
++  buildGuardedFillOperation,
++  chooseGuardRoute,
++  DEFAULT_FILL_GUARD_TOLERANCE_BPS,
++  deltasToJson,
++  envelopeToCliJson,
++  poolSubmitOperation,
++  Reconciliation,
++  reconcileExecution,
++} from './utils/guarded_fill_route.js';
++import { PositionDeltas } from './utils/fill_guard.js';
+ 
+ export type BidderSubmission = AuctionBid | FillerUnwind;
+ 
+@@ -124,6 +141,18 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
+           sorobanHelper.setFeeLevel('high');
+         }
+         let result;
++        // An earlier guarded fill for this auction whose send outcome is unknown may still land: no
++        // route (guarded, explicit unguarded fallback, or guard switched off since) may send another
++        // user-liquidation fill for this pool/user until that hash is resolved on chain.
++        if (auctionBid.auctionEntry.auction_type === AuctionType.Liquidation) {
++          const blocking = this.db.getBlockingGuardedFill(
++            auctionBid.auctionEntry.pool_id,
++            auctionBid.auctionEntry.user_id
++          );
++          if (blocking && !(await this.resolveBlockingGuardedFill(sorobanHelper, blocking))) {
++            return true;
++          }
++        }
+         // use the interest auction filler if it exists and the auction is an interest auction
+         if (
+           APP_CONFIG.interestFillerAddress !== undefined &&
+@@ -143,15 +172,112 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
+             APP_CONFIG.fillerKeypair
+           );
+         } else {
+-          result = await sorobanHelper.submitTransaction(
+-            pool.submit({
+-              from: auctionBid.auctionEntry.filler,
+-              spender: auctionBid.auctionEntry.filler,
+-              to: auctionBid.auctionEntry.filler,
+-              requests: fill.requests,
+-            }),
+-            APP_CONFIG.fillerKeypair
++          const route = chooseGuardRoute(
++            APP_CONFIG.fillGuardAddress,
++            auctionBid.auctionEntry.auction_type,
++            fill.requests,
++            auctionBid.auctionEntry.user_id,
++            fill.percent,
++            APP_CONFIG.fillGuardAllowUnguardedFallback === true
+           );
++          if (route.kind === 'blocked') {
++            // Fail closed: the guard is on and this user-liquidation fill cannot be wrapped.
++            const msg =
++              `Fill guard blocked auction fill (nothing sent)\n` +
++              `Pool: ${auctionBid.auctionEntry.pool_id}\n` +
++              `User: ${auctionBid.auctionEntry.user_id}\n` +
++              `Reason: ${route.reason}`;
++            logger.warn(msg);
++            await sendNotification(msg, NotificationLevel.HIGH);
++            return true;
++          }
++          if (route.kind === 'guard') {
++            // Fails closed: an inconsistent snapshot or a fill the guard would reject sends nothing.
++            const guarded = await buildGuardedFillOperation(sorobanHelper, {
++              guardAddress: APP_CONFIG.fillGuardAddress as string,
++              poolId: auctionBid.auctionEntry.pool_id,
++              filler: auctionBid.auctionEntry.filler,
++              borrower: auctionBid.auctionEntry.user_id,
++              fillPercent: fill.percent,
++              // the stored auction this fill was planned from; any change aborts (replan next round)
++              plannedAuction: { block: auction.data.block, bid: auction.data.bid, lot: auction.data.lot },
++              nextLedger,
++              toleranceBps: APP_CONFIG.fillGuardToleranceBps ?? DEFAULT_FILL_GUARD_TOLERANCE_BPS,
++            });
++            logger.info(
++              `Using fill guard ${APP_CONFIG.fillGuardAddress} for auction fill (snapshot ledger ` +
++                `${guarded.snapshot.ledger}). Fill guard envelope: ${envelopeToCliJson(guarded.envelope)}`
++            );
++            // A footprint restore would be a separate, unguarded transaction: refuse it here.
++            // The intent is persisted (pending_send) before broadcast; if that write fails, nothing is sent.
++            let pendingHash: string | undefined;
++            let sent;
++            try {
++              sent = await sorobanHelper.submitTransaction(guarded.operation, APP_CONFIG.fillerKeypair, {
++                allowRestore: false,
++                onBeforeSend: (txHash: string) => {
++                  this.db.setGuardedFillEntry({
++                    tx_hash: txHash,
++                    pool_id: auctionBid.auctionEntry.pool_id,
++                    filler: auctionBid.auctionEntry.filler,
++                    user_id: auctionBid.auctionEntry.user_id,
++                    auction_type: auctionBid.auctionEntry.auction_type,
++                    fill_block: 0,
++                    timestamp: 0,
++                    reconciliation: 'pending_send',
++                    detail: null,
++                    planned_deltas: deltasToJson(guarded.expected),
++                    observed_deltas: null,
++                    est_bid_total: fill.bidValue,
++                    est_lot_total: fill.lotValue,
++                    est_profit: fill.lotValue - fill.bidValue,
++                  });
++                  pendingHash = txHash;
++                },
++              });
++            } catch (e: any) {
++              if (pendingHash && isDefinitiveSendFailure(e, pendingHash)) {
++                // Rejected at send or FAILED on chain for exactly this hash: proven not applied.
++                try {
++                  this.db.setGuardedFillStatus(
++                    pendingHash,
++                    'send_failed',
++                    sanitizeTransportMessage(e?.message ?? e)
++                  );
++                } catch (dbErr: any) {
++                  logger.error(`Could not mark guarded fill ${pendingHash} as failed: ${dbErr?.message ?? dbErr}`);
++                }
++                throw e; // the queue may replan: nothing was applied
++              }
++              if (pendingHash || isSendOutcomeUnknown(e)) {
++                // Fail closed: once the intent is persisted, any other error (unknown outcome, an
++                // unexpected status, a parsing or logging error) may hide a fill that landed. Block this
++                // auction (no retry, no new fill) until the persisted hash is resolved on chain.
++                const hash = pendingHash ?? (e as any).txHash;
++                const reason = isSendOutcomeUnknown(e) ? e.reason : `error after send: ${e?.message ?? e}`;
++                await this.markSendOutcomeUnknown(auctionBid, hash, sanitizeTransportMessage(reason));
++                return true;
++              }
++              throw e; // failed before anything was persisted or broadcast: the queue may replan
++            }
++            // From here on the fill is on chain: nothing below may throw into the retry path, which
++            // could send the fill again. Guarded fills are recorded apart (estimate + reconciliation)
++            // and never unwound automatically from the pre-trade quote.
++            await this.recordGuardedFill(auctionBid, fill, guarded, sent);
++            return true;
++          } else {
++            if (APP_CONFIG.fillGuardAddress) {
++              logger.info(`Fill guard not used: ${route.reason}`);
++            }
++            result = await sorobanHelper.submitTransaction(
++              poolSubmitOperation(
++                auctionBid.auctionEntry.pool_id,
++                auctionBid.auctionEntry.filler,
++                fill.requests
++              ),
++              APP_CONFIG.fillerKeypair
++            );
++          }
+         }
+         const [scaledAuction] = auction.scale(result.ledger, fill.percent);
+         this.db.setFilledAuctionEntry({
+@@ -219,6 +345,123 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
+     }
+   }
+ 
++  /**
++   * Block a guarded fill whose send outcome is unknown. Never throws, never retries.
++   */
++  async markSendOutcomeUnknown(auctionBid: AuctionBid, txHash: string, reason: string): Promise<void> {
++    const entry = auctionBid.auctionEntry;
++    try {
++      this.db.setGuardedFillStatus(txHash, 'send_outcome_unknown', reason);
++    } catch (e: any) {
++      logger.error(`Could not mark guarded fill ${txHash} as outcome unknown: ${e?.message ?? e}`);
++    }
++    const msg =
++      `Guarded fill send outcome UNKNOWN: no new fill for this auction until the hash is resolved\n` +
++      `Pool: ${entry.pool_id}\nUser: ${entry.user_id}\nHash ${txHash}\nReason: ${reason}\n` +
++      `The bot re-checks the hash on chain before any new attempt; operator review required.`;
++    try {
++      logger.warn(msg);
++      await sendNotification(msg, NotificationLevel.HIGH);
++    } catch (e: any) {
++      logger.error(`Could not notify unknown send outcome ${txHash}: ${e?.message ?? e}`);
++    }
++  }
++
++  /**
++   * Resolve an earlier guarded fill whose outcome was unknown. Returns true only when it is proven
++   * FAILED on chain (replanning allowed). SUCCESS records it and returns false (the auction changed;
++   * a fresh plan comes from the next round). NOT_FOUND or an RPC error keeps the block.
++   */
++  async resolveBlockingGuardedFill(sorobanHelper: SorobanHelper, blocking: GuardedFillEntry): Promise<boolean> {
++    let outcome: Awaited<ReturnType<SorobanHelper['getTransactionOutcome']>> | undefined;
++    try {
++      outcome = await sorobanHelper.getTransactionOutcome(blocking.tx_hash);
++    } catch (e: any) {
++      outcome = undefined;
++    }
++    try {
++      if (outcome?.status === 'FAILED') {
++        this.db.setGuardedFillStatus(blocking.tx_hash, 'send_failed', 'resolved on chain: FAILED');
++        return true;
++      }
++      if (outcome?.status === 'SUCCESS') {
++        this.db.setGuardedFillStatus(
++          blocking.tx_hash,
++          'indeterminate',
++          `resolved on chain: SUCCESS at ledger ${outcome.ledger}; positions not reconciled, operator review required`
++        );
++        const msg =
++          `Guarded fill ${blocking.tx_hash} landed after an unknown send outcome (ledger ${outcome.ledger}).\n` +
++          `Pool: ${blocking.pool_id}\nUser: ${blocking.user_id}\nNo automatic unwind; operator review required.`;
++        logger.warn(msg);
++        await sendNotification(msg, NotificationLevel.HIGH);
++        return false;
++      }
++    } catch (e: any) {
++      logger.error(`Could not resolve guarded fill ${blocking.tx_hash}: ${e?.message ?? e}`);
++      return false;
++    }
++    logger.warn(
++      `Guarded fill ${blocking.tx_hash} outcome still unknown (pool ${blocking.pool_id}, user ${blocking.user_id}); ` +
++        `no new fill for this auction until it is resolved`
++    );
++    return false;
++  }
++
++  /**
++   * Record a guarded fill that is already on chain. Never throws: a failure here is reported as
++   * an indeterminate reconciliation with the tx hash, and the submission is acknowledged so the
++   * queue does not retry (a retry could repeat the fill). No automatic unwind is queued for
++   * guarded fills; the operator unwinds from the executed positions.
++   */
++  async recordGuardedFill(
++    auctionBid: AuctionBid,
++    fill: { percent: number; bidValue: number; lotValue: number },
++    guarded: { snapshot: { before: Positions }; expected: PositionDeltas },
++    sent: { txHash: string; ledger: number; latestLedgerCloseTime: number; returnValue?: xdr.ScVal }
++  ): Promise<void> {
++    const entry = auctionBid.auctionEntry;
++    let rec: Reconciliation;
++    try {
++      rec = reconcileExecution(guarded.snapshot.before, guarded.expected, sent.returnValue);
++    } catch (e: any) {
++      rec = { status: 'indeterminate', reason: `reconciliation failed: ${e?.message ?? e}` };
++    }
++    const detail = rec.status === 'indeterminate' ? rec.reason : null;
++    try {
++      this.db.setGuardedFillEntry({
++        tx_hash: sent.txHash,
++        pool_id: entry.pool_id,
++        filler: entry.filler,
++        user_id: entry.user_id,
++        auction_type: entry.auction_type,
++        fill_block: sent.ledger,
++        timestamp: sent.latestLedgerCloseTime,
++        reconciliation: rec.status,
++        detail,
++        planned_deltas: deltasToJson(guarded.expected),
++        observed_deltas: rec.status === 'indeterminate' ? null : deltasToJson(rec.observed),
++        est_bid_total: fill.bidValue,
++        est_lot_total: fill.lotValue,
++        est_profit: fill.lotValue - fill.bidValue,
++      });
++    } catch (e: any) {
++      logger.error(`Guarded fill ${sent.txHash} was sent but could not be recorded: ${e?.message ?? e}`);
++    }
++    const msg =
++      `Guarded fill sent (automatic unwind is off for guarded fills)\n` +
++      `Pool: ${entry.pool_id}\nUser: ${entry.user_id}\nHash ${sent.txHash}\nLedger ${sent.ledger}\n` +
++      `Reconciliation: ${rec.status}${detail ? ` (${detail})` : ''}\n` +
++      `Planned ${deltasToJson(guarded.expected)}` +
++      (rec.status === 'indeterminate' ? '' : `\nObserved ${deltasToJson(rec.observed)}`);
++    try {
++      logger.warn(msg);
++      await sendNotification(msg, rec.status === 'consistent_with_simulation' ? NotificationLevel.MED : NotificationLevel.HIGH);
++    } catch (e: any) {
++      logger.error(`Could not notify guarded fill ${sent.txHash}: ${e?.message ?? e}`);
++    }
++  }
++
+   async submitUnwind(sorobanHelper: SorobanHelper, fillerUnwind: FillerUnwind): Promise<boolean> {
+     logger.info(
+       `Submitting unwind for filler ${APP_CONFIG.fillerKeypair.publicKey()} for auction type ${AuctionType[fillerUnwind.filledAuction.type]} in pool ${fillerUnwind.poolId}`
+diff --git a/src/utils/config.ts b/src/utils/config.ts
+index 2bbbe95..4aa9399 100644
+--- a/src/utils/config.ts
++++ b/src/utils/config.ts
+@@ -1,4 +1,4 @@
+-import { Keypair } from '@stellar/stellar-sdk';
++import { Keypair, StrKey } from '@stellar/stellar-sdk';
+ import { readFileSync } from 'fs';
+ import { parse } from './json.js';
+ import { NotificationLevel } from './notifier.js';
+@@ -66,6 +66,13 @@ export interface AppConfig {
+   discordWebhook: string | undefined;
+   highBaseFee: number | undefined;
+   baseFee: number | undefined;
++  // BlendLiquidationFillGuard: route single-request user-liquidation fills through it.
++  // undefined or '' = guard off; otherwise a C... contract address.
++  fillGuardAddress: string | undefined;
++  fillGuardToleranceBps: number | undefined;
++  // With the guard on, a user-liquidation fill the guard cannot wrap is NOT sent unless this is
++  // true (default false). Bad-debt and interest auctions always keep the unguarded route.
++  fillGuardAllowUnguardedFallback: boolean | undefined;
+ }
+ 
+ let APP_CONFIG: AppConfig;
+@@ -106,7 +113,16 @@ export function validateAppConfig(config: any): boolean {
+     (config.slackWebhook !== undefined && typeof config.slackWebhook !== 'string') ||
+     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
+     (config.highBaseFee !== undefined && typeof config.highBaseFee !== 'number') ||
+-    (config.baseFee !== undefined && typeof config.baseFee !== 'number')
++    (config.baseFee !== undefined && typeof config.baseFee !== 'number') ||
++    (config.fillGuardAddress !== undefined &&
++      (typeof config.fillGuardAddress !== 'string' ||
++        (config.fillGuardAddress !== '' && !StrKey.isValidContract(config.fillGuardAddress)))) ||
++    (config.fillGuardAllowUnguardedFallback !== undefined &&
++      typeof config.fillGuardAllowUnguardedFallback !== 'boolean') ||
++    (config.fillGuardToleranceBps !== undefined &&
++      (!Number.isInteger(config.fillGuardToleranceBps) ||
++        config.fillGuardToleranceBps < 0 ||
++        config.fillGuardToleranceBps > 10000))
+   ) {
+     console.log('Invalid app config');
+     return false;
+diff --git a/src/utils/db.ts b/src/utils/db.ts
+index e3ec940..3a37109 100644
+--- a/src/utils/db.ts
++++ b/src/utils/db.ts
+@@ -56,6 +56,47 @@ export interface PriceEntry {
+   timestamp: number;
+ }
+ 
++/** Same schema as db/init_db.sql; created on first use so existing databases need no migration. */
++export const GUARDED_FILLS_DDL =
++  'CREATE TABLE IF NOT EXISTS guarded_fills (' +
++  'tx_hash TEXT PRIMARY KEY, pool_id TEXT NOT NULL, filler TEXT NOT NULL, user_id TEXT NOT NULL, ' +
++  'auction_type INTEGER NOT NULL, fill_block INTEGER NOT NULL, timestamp INTEGER NOT NULL, ' +
++  "reconciliation TEXT NOT NULL CHECK (reconciliation IN ('consistent_with_simulation', 'differs', 'indeterminate', " +
++  "'pending_send', 'send_outcome_unknown', 'send_failed')), " +
++  'detail TEXT, planned_deltas JSON NOT NULL, observed_deltas JSON, ' +
++  'est_bid_total REAL NOT NULL, est_lot_total REAL NOT NULL, est_profit REAL NOT NULL)';
++
++export type GuardedFillStatus =
++  | 'consistent_with_simulation'
++  | 'differs'
++  | 'indeterminate'
++  | 'pending_send'
++  | 'send_outcome_unknown'
++  | 'send_failed';
++
++/** Statuses that block any new guarded fill for the same pool and user until resolved. */
++export const BLOCKING_GUARDED_STATUSES: GuardedFillStatus[] = ['pending_send', 'send_outcome_unknown'];
++
++export interface GuardedFillEntry {
++  tx_hash: string;
++  pool_id: string;
++  filler: string;
++  user_id: string;
++  auction_type: AuctionType;
++  fill_block: number;
++  timestamp: number;
++  // pending_send: written before broadcast; send_outcome_unknown: may have landed, blocks new fills
++  // for the same pool/user until resolved; send_failed: proven not applied (replanning allowed).
++  reconciliation: GuardedFillStatus;
++  detail: string | null;
++  planned_deltas: string;
++  observed_deltas: string | null;
++  // Pre-trade estimates from the planned quote, NOT executed amounts.
++  est_bid_total: number;
++  est_lot_total: number;
++  est_profit: number;
++}
++
+ export interface FilledAuctionEntry {
+   // The transaction hash
+   tx_hash: string;
+@@ -464,6 +505,75 @@ export class AuctioneerDatabase {
+     }
+   }
+ 
++  //********** Guarded Fill Table **********//
++
++  /**
++   * Record a fill sent through the fill guard. Amounts here are the bot's PRE-TRADE ESTIMATE
++   * (est_*), kept apart from `filled_auctions` so they are never read as executed amounts; the
++   * reconciliation status says how the returned positions compared with the simulation.
++   */
++  setGuardedFillEntry(entry: GuardedFillEntry): RunResult {
++    try {
++      this.db.exec(GUARDED_FILLS_DDL);
++      return this.db
++        .prepare(
++          'INSERT OR REPLACE INTO guarded_fills (tx_hash, pool_id, filler, user_id, auction_type, fill_block, timestamp, ' +
++            'reconciliation, detail, planned_deltas, observed_deltas, est_bid_total, est_lot_total, est_profit) ' +
++            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
++        )
++        .run(
++          entry.tx_hash,
++          entry.pool_id,
++          entry.filler,
++          entry.user_id,
++          entry.auction_type,
++          entry.fill_block,
++          entry.timestamp,
++          entry.reconciliation,
++          entry.detail,
++          entry.planned_deltas,
++          entry.observed_deltas,
++          entry.est_bid_total,
++          entry.est_lot_total,
++          entry.est_profit
++        );
++    } catch (error: any) {
++      logger.error(`Error setting guarded fill entry: ${error}`);
++      throw error;
++    }
++  }
++
++  /** Update only the status and detail of a guarded fill (e.g. after an unknown send outcome). */
++  setGuardedFillStatus(tx_hash: string, status: GuardedFillStatus, detail: string | null): RunResult {
++    try {
++      this.db.exec(GUARDED_FILLS_DDL);
++      return this.db
++        .prepare('UPDATE guarded_fills SET reconciliation = ?, detail = ? WHERE tx_hash = ?')
++        .run(status, detail, tx_hash);
++    } catch (error: any) {
++      logger.error(`Error updating guarded fill status: ${error}`);
++      throw error;
++    }
++  }
++
++  /**
++   * The guarded fill for this pool and user whose send outcome is still unresolved, if any. While one
++   * exists the bot must not build a new fill for that auction: the earlier one may still land.
++   */
++  getBlockingGuardedFill(pool_id: string, user_id: string): GuardedFillEntry | undefined {
++    try {
++      this.db.exec(GUARDED_FILLS_DDL);
++      return this.db
++        .prepare(
++          `SELECT * FROM guarded_fills WHERE pool_id = ? AND user_id = ? AND reconciliation IN (${BLOCKING_GUARDED_STATUSES.map(() => '?').join(', ')}) ORDER BY rowid DESC LIMIT 1`
++        )
++        .get(pool_id, user_id, ...BLOCKING_GUARDED_STATUSES) as GuardedFillEntry | undefined;
++    } catch (error: any) {
++      logger.error(`Error reading guarded fills: ${error}`);
++      throw error;
++    }
++  }
++
+   //********** Filled Auction Table **********//
+ 
+   /**
+diff --git a/src/utils/guarded_fill_route.ts b/src/utils/guarded_fill_route.ts
+new file mode 100644
+index 0000000..b9708ba
+--- /dev/null
++++ b/src/utils/guarded_fill_route.ts
+@@ -0,0 +1,276 @@
++import { AuctionData, PoolContractV2, Positions, Request, RequestType } from '@blend-capital/blend-sdk';
++import { Contract, nativeToScVal, StrKey, xdr } from '@stellar/stellar-sdk';
++import { AuctionType } from './db.js';
++import {
++  buildEnvelope,
++  computeDeltas,
++  FillEnvelope,
++  FillGuardContract,
++  PositionDeltas,
++} from './fill_guard.js';
++
++/** Ledgers the guarded fill stays valid after the ledger it was planned for. */
++export const FILL_GUARD_LEDGER_WINDOW = 5;
++export const DEFAULT_FILL_GUARD_TOLERANCE_BPS = 200;
++/** Attempts to read before-state, auction and simulated fill from one ledger. */
++export const SNAPSHOT_ATTEMPTS = 3;
++const AUCTION_TYPE_USER_LIQ = 0;
++
++/**
++ * - guard: send the single user-liquidation fill through `guarded_fill`.
++ * - legacy: keep the bot's existing `pool.submit` (guard off, or an auction type the guard does
++ *   not cover: bad debt and interest). These fills are NOT protected by the guard.
++ * - blocked: a user-liquidation fill the guard cannot wrap (extra health-factor requests or a
++ *   request that is not the planned fill). Nothing is sent unless the operator explicitly allows
++ *   an unguarded fallback (`fillGuardAllowUnguardedFallback`), which then goes as `legacy`.
++ */
++export type GuardRoute =
++  | { kind: 'guard' }
++  | { kind: 'legacy'; reason: string }
++  | { kind: 'blocked'; reason: string };
++
++/** `fillGuardAddress`: undefined or '' disables the guard; anything else must be a C... contract. */
++export function fillGuardAddressError(addr: unknown): string | undefined {
++  if (addr === undefined || addr === '') return undefined;
++  if (typeof addr !== 'string' || !StrKey.isValidContract(addr)) {
++    return 'fillGuardAddress must be empty (guard off) or a valid C... contract address';
++  }
++  return undefined;
++}
++
++export function chooseGuardRoute(
++  guardAddress: string | undefined,
++  auctionType: AuctionType,
++  requests: Request[],
++  borrower: string,
++  fillPercent: number,
++  allowUnguardedFallback = false
++): GuardRoute {
++  if (guardAddress === undefined || guardAddress === '') {
++    return { kind: 'legacy', reason: 'fillGuardAddress not configured (guard off)' };
++  }
++  if (auctionType !== AuctionType.Liquidation) {
++    return {
++      kind: 'legacy',
++      reason: `auction type ${AuctionType[auctionType]} is outside the guard's scope; sent unguarded as before`,
++    };
++  }
++  let mismatch: string | undefined;
++  if (requests.length !== 1) {
++    mismatch = `fill needs ${requests.length} requests; the guard submits only the fill`;
++  } else {
++    const [r] = requests;
++    if (
++      r.request_type !== RequestType.FillUserLiquidationAuction ||
++      r.address !== borrower ||
++      r.amount !== BigInt(fillPercent)
++    ) {
++      mismatch = 'request is not the planned user-liquidation fill';
++    }
++  }
++  if (mismatch === undefined) return { kind: 'guard' };
++  if (allowUnguardedFallback) {
++    return { kind: 'legacy', reason: `${mismatch}; operator allowed unguarded fallback` };
++  }
++  return { kind: 'blocked', reason: `${mismatch}; not sent (unguarded fallback is off)` };
++}
++
++/** One simulated read-only or state-changing invocation, with the ledger it was simulated on. */
++export interface SimResult {
++  retval: xdr.ScVal;
++  latestLedger: number;
++}
++
++export interface FillSimulator {
++  /** Simulate `operation` (base64 XDR) as `source`; never signs or sends. Throws on failure. */
++  simulateOperation(operation: string, source: string): Promise<SimResult>;
++}
++
++/** The stored auction the bot planned the fill from (block and the remaining bid/lot). */
++export interface PlannedAuction {
++  block: number;
++  bid: Map<string, bigint>;
++  lot: Map<string, bigint>;
++}
++
++export interface GuardedFillParams {
++  guardAddress: string;
++  poolId: string;
++  filler: string;
++  borrower: string;
++  fillPercent: number;
++  plannedAuction: PlannedAuction;
++  nextLedger: number;
++  toleranceBps: number;
++}
++
++export interface FillSnapshot {
++  ledger: number;
++  before: Positions;
++  expectedAfter: Positions;
++  auctionBlock: number;
++}
++
++function sameAssetMap(a: Map<string, bigint>, b: Map<string, bigint>): boolean {
++  if (a.size !== b.size) return false;
++  for (const [k, v] of a) if (b.get(k) !== v) return false;
++  return true;
++}
++
++/**
++ * Why the auction read in the snapshot is not the one the fill was planned from, or undefined.
++ * A competing partial fill keeps the block but shrinks the stored bid/lot, so the block alone
++ * does not prove the auction is unchanged.
++ */
++export function auctionChange(planned: PlannedAuction, seen: PlannedAuction): string | undefined {
++  if (seen.block !== planned.block) return `auction block ${seen.block} is not the planned ${planned.block}`;
++  if (!sameAssetMap(seen.bid, planned.bid) || !sameAssetMap(seen.lot, planned.lot)) {
++    return `auction ${planned.block} bid/lot changed since the fill was planned`;
++  }
++  return undefined;
++}
++
++function getPositionsOp(poolId: string, user: string): string {
++  return new Contract(poolId).call('get_positions', nativeToScVal(user, { type: 'address' })).toXDR('base64');
++}
++
++function getAuctionOp(poolId: string, borrower: string): string {
++  return new Contract(poolId)
++    .call('get_auction', xdr.ScVal.scvU32(AUCTION_TYPE_USER_LIQ), nativeToScVal(borrower, { type: 'address' }))
++    .toXDR('base64');
++}
++
++/**
++ * Before-positions, the auction and the simulated fill, all read on the same ledger. The bot's
++ * cached `loadUser` is not used: a position that changed between a cached read and the
++ * simulation would leak into the deltas. Retries when the three reads land on different ledgers
++ * and throws after `SNAPSHOT_ATTEMPTS`, or when the auction is not the one the bot planned for.
++ */
++export async function readFillSnapshot(sim: FillSimulator, p: GuardedFillParams): Promise<FillSnapshot> {
++  const fillRequest: Request = {
++    request_type: RequestType.FillUserLiquidationAuction,
++    address: p.borrower,
++    amount: BigInt(p.fillPercent),
++  };
++  const fillOp = poolSubmitOperation(p.poolId, p.filler, [fillRequest]);
++  const ledgers: number[][] = [];
++  for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
++    const before = await sim.simulateOperation(getPositionsOp(p.poolId, p.filler), p.filler);
++    const auction = await sim.simulateOperation(getAuctionOp(p.poolId, p.borrower), p.filler);
++    const after = await sim.simulateOperation(fillOp, p.filler);
++    const seen = [before.latestLedger, auction.latestLedger, after.latestLedger];
++    ledgers.push(seen);
++    if (seen.every((l) => Number.isInteger(l) && l > 0 && l === seen[0])) {
++      const data = AuctionData.fromScVal(auction.retval);
++      const changed = auctionChange(p.plannedAuction, { block: data.block, bid: data.bid, lot: data.lot });
++      if (changed !== undefined) {
++        // The quote, percent and amounts were computed from another auction state: replan, don't send.
++        throw new Error(`${changed} (ledger ${seen[0]}); not sending, replan from the current auction`);
++      }
++      return {
++        ledger: seen[0],
++        before: Positions.fromScVal(before.retval),
++        expectedAfter: Positions.fromScVal(after.retval),
++        auctionBlock: data.block,
++      };
++    }
++  }
++  throw new Error(`could not read a consistent snapshot (ledgers ${JSON.stringify(ledgers)}); not sending`);
++}
++
++/**
++ * Snapshot, widen the simulated deltas with the tolerance and return the `guarded_fill`
++ * operation. Throws (no fill is sent) when the snapshot is inconsistent or the simulated fill is
++ * one the guard would reject.
++ */
++export async function buildGuardedFillOperation(
++  sim: FillSimulator,
++  p: GuardedFillParams
++): Promise<{ operation: string; envelope: FillEnvelope; snapshot: FillSnapshot; expected: PositionDeltas }> {
++  const snapshot = await readFillSnapshot(sim, p);
++  const expected = computeDeltas(snapshot.before, snapshot.expectedAfter);
++  const envelope = buildEnvelope({
++    pool: p.poolId,
++    borrower: p.borrower,
++    expectedAuctionBlock: p.plannedAuction.block,
++    maxLedger: Math.max(p.nextLedger, snapshot.ledger + 1) + FILL_GUARD_LEDGER_WINDOW,
++    fillPercent: p.fillPercent,
++    deltas: expected,
++    toleranceBps: p.toleranceBps,
++  });
++  return {
++    operation: new FillGuardContract(p.guardAddress).guarded_fill(p.filler, envelope),
++    envelope,
++    snapshot,
++    expected,
++  };
++}
++
++function sameMap(a: Map<number, bigint>, b: Map<number, bigint>): boolean {
++  if (a.size !== b.size) return false;
++  for (const [k, v] of a) if (b.get(k) !== v) return false;
++  return true;
++}
++
++/**
++ * How the positions returned by `guarded_fill` compare with the simulation the envelope was built
++ * from. `consistent_with_simulation` is a conservative check, not proof of the executed amount:
++ * the snapshot is from an earlier ledger and another transaction could also have moved the
++ * filler's positions. `indeterminate` covers a missing or undecodable return value.
++ */
++export type Reconciliation =
++  | { status: 'consistent_with_simulation'; observed: PositionDeltas }
++  | { status: 'differs'; observed: PositionDeltas }
++  | { status: 'indeterminate'; reason: string };
++
++export function reconcileExecution(
++  snapshotBefore: Positions,
++  expected: PositionDeltas,
++  returnValue: xdr.ScVal | undefined
++): Reconciliation {
++  if (returnValue === undefined) return { status: 'indeterminate', reason: 'guarded_fill returned no value' };
++  let observed: PositionDeltas;
++  try {
++    observed = computeDeltas(snapshotBefore, Positions.fromScVal(returnValue));
++  } catch (e) {
++    return { status: 'indeterminate', reason: `guarded_fill return value could not be decoded: ${(e as Error).message}` };
++  }
++  const same =
++    sameMap(observed.collateral, expected.collateral) &&
++    sameMap(observed.liabilities, expected.liabilities) &&
++    sameMap(observed.supply, expected.supply);
++  return { status: same ? 'consistent_with_simulation' : 'differs', observed };
++}
++
++/**
++ * Envelope in the JSON format of `fillguard_cli/fillguard.py` (`--envelope-file`), so a logged
++ * fill can be re-simulated with the CLI (`send`, no broadcast) after the state changed.
++ */
++export function envelopeToCliJson(e: FillEnvelope): string {
++  const bounds = (m: Map<number, { min: bigint; max: bigint }>) =>
++    Object.fromEntries(
++      [...m.entries()]
++        .sort(([a], [b]) => a - b)
++        .map(([k, b]) => [String(k), { max: b.max.toString(), min: b.min.toString() }])
++    );
++  return JSON.stringify({
++    borrower: e.borrower,
++    collateral_bounds: bounds(e.collateralBounds),
++    expected_auction_block: e.expectedAuctionBlock,
++    fill_percent: e.fillPercent,
++    liability_bounds: bounds(e.liabilityBounds),
++    max_ledger: e.maxLedger,
++    pool: e.pool,
++  });
++}
++
++export function deltasToJson(d: PositionDeltas): string {
++  const o = (m: Map<number, bigint>) =>
++    Object.fromEntries([...m.entries()].sort(([a], [b]) => a - b).map(([k, v]) => [String(k), v.toString()]));
++  return JSON.stringify({ collateral: o(d.collateral), liabilities: o(d.liabilities), supply: o(d.supply) });
++}
++
++/** The bare `pool.submit` the bot sends today. */
++export function poolSubmitOperation(poolId: string, filler: string, requests: Request[]): string {
++  return new PoolContractV2(poolId).submit({ from: filler, spender: filler, to: filler, requests });
++}
+diff --git a/src/utils/send_outcome.ts b/src/utils/send_outcome.ts
+new file mode 100644
+index 0000000..387380b
+--- /dev/null
++++ b/src/utils/send_outcome.ts
+@@ -0,0 +1,86 @@
++import { TransactionBuilder } from '@stellar/stellar-sdk';
++/**
++ * The transaction may have reached the network, but its result is not known: the RPC accepted it
++ * (PENDING) and getTransaction kept answering NOT_FOUND until the wait ran out, the RPC answered
++ * DUPLICATE, or the transport failed while sending or polling. Retrying such a fill could fill the
++ * auction twice, so the guarded route must not build a new fill for the same auction until this
++ * hash is resolved (confirmed SUCCESS or FAILED on chain).
++ */
++export class SendOutcomeUnknownError extends Error {
++  readonly txHash: string;
++  readonly reason: string;
++  constructor(txHash: string, reason: string, message?: string) {
++    super(message ?? `send outcome unknown for ${txHash}: ${reason}`);
++    this.name = 'SendOutcomeUnknownError';
++    this.txHash = txHash;
++    this.reason = reason;
++  }
++}
++
++export function isSendOutcomeUnknown(e: unknown): e is SendOutcomeUnknownError {
++  return e instanceof SendOutcomeUnknownError || (e as any)?.name === 'SendOutcomeUnknownError';
++}
++
++/**
++ * Marks an error as a definitive failure of the transaction with this hash: the RPC rejected it at
++ * send time (status ERROR) or getTransaction answered FAILED for that exact hash. Only such an error
++ * proves the fill was not applied; anything else after broadcast leaves the outcome unknown.
++ */
++export function markDefinitiveSendFailure<T>(error: T, txHash: string, phase: 'rejected' | 'failed'): T {
++  if (error !== null && typeof error === 'object') {
++    (error as any).definitiveSendFailure = { txHash, phase };
++  }
++  return error;
++}
++
++export function isDefinitiveSendFailure(e: unknown, txHash: string): boolean {
++  const mark = (e as any)?.definitiveSendFailure;
++  return !!mark && typeof mark === 'object' && mark.txHash === txHash &&
++    (mark.phase === 'rejected' || mark.phase === 'failed');
++}
++
++const URL_RE = /\b([a-z][a-z0-9+.-]*):\/\/(?:[^\s/@'"<>]*@)?([^\s/:?#'"<>]+)(?::\d+)?[^\s'"<>]*/gi;
++const SECRET_PAIR_RE = /\b(api[_-]?key|access[_-]?token|token|secret|password|passwd|auth(?:orization)?)\b\s*[=:]\s*[^\s&,;'"]+/gi;
++
++/**
++ * Strip what a transport error may carry from the endpoint: URL userinfo, path and query (an RPC
++ * provider token can live in any of them) and key=value secrets. Keeps scheme and host only, and
++ * caps the length, before the text is persisted or sent in a notification.
++ */
++export function sanitizeTransportMessage(message: unknown): string {
++  const text = String(message ?? '');
++  const cleaned = text
++    .replace(URL_RE, (_m, scheme: string, host: string) => `${scheme}://${host}`)
++    .replace(SECRET_PAIR_RE, (_m, key: string) => `${key}=[redacted]`);
++  return cleaned.length > 300 ? `${cleaned.slice(0, 300)}…` : cleaned;
++}
++
++/**
++ * Hash of the transaction a getTransaction reply is actually about, derived from the reply's own
++ * envelope (the SDK fills `txHash` from the request argument, so it proves nothing). Returns
++ * undefined when the envelope is missing or cannot be decoded for this network, which callers
++ * must treat as "outcome unknown".
++ */
++export function replyEnvelopeHash(reply: unknown, networkPassphrase: string): string | undefined {
++  try {
++    const envelope = (reply as any)?.envelopeXdr;
++    if (!envelope) return undefined;
++    const b64 =
++      typeof envelope === 'string'
++        ? envelope
++        : typeof envelope?.toXDR === 'function'
++          ? envelope.toXDR('base64')
++          : undefined;
++    if (typeof b64 !== 'string' || b64.length === 0) return undefined;
++    const tx = TransactionBuilder.fromXDR(b64, networkPassphrase);
++    return Buffer.from(tx.hash()).toString('hex');
++  } catch {
++    return undefined;
++  }
++}
++
++/** True only when the reply's own envelope hashes to the transaction we persisted. */
++export function replyIsForHash(reply: unknown, txHash: string, networkPassphrase: string): boolean {
++  const derived = replyEnvelopeHash(reply, networkPassphrase);
++  return derived !== undefined && derived === txHash;
++}
+diff --git a/src/utils/soroban_helper.ts b/src/utils/soroban_helper.ts
+index 765ac71..3387c59 100644
+--- a/src/utils/soroban_helper.ts
++++ b/src/utils/soroban_helper.ts
+@@ -28,6 +28,12 @@ import {
+ } from '@stellar/stellar-sdk';
+ import { APP_CONFIG } from './config.js';
+ import { logger } from './logger.js';
++import {
++  markDefinitiveSendFailure,
++  replyIsForHash,
++  sanitizeTransportMessage,
++  SendOutcomeUnknownError,
++} from './send_outcome.js';
+ 
+ export interface PoolUserEst {
+   estimate: PositionsEstimate;
+@@ -361,6 +367,31 @@ export class SorobanHelper {
+     }
+   }
+ 
++  /**
++   * Simulate one operation (base64 XDR) as `source` and return its result with the ledger the
++   * simulation ran on. Never signs or sends. Used by the fill guard to read the filler's
++   * positions, the auction and the simulated fill on one ledger. Throws on failure.
++   */
++  async simulateOperation(
++    operation: string,
++    source: string
++  ): Promise<{ retval: xdr.ScVal; latestLedger: number }> {
++    const account = new Account(source, '0');
++    const tx = new TransactionBuilder(account, {
++      networkPassphrase: this.network.passphrase,
++      fee: BASE_FEE,
++      timebounds: { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 5 * 60 * 1000 },
++    })
++      .addOperation(xdr.Operation.fromXDR(operation, 'base64'))
++      .build();
++    const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
++    const result = await stellarRpc.simulateTransaction(tx);
++    if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
++      return { retval: result.result.retval, latestLedger: result.latestLedger };
++    }
++    throw new Error(`simulation failed: ${rpc.Api.isSimulationError(result) ? result.error : 'no result'}`);
++  }
++
+   async simBalance(tokenId: string, userId: string): Promise<bigint> {
+     try {
+       let contract = new Contract(tokenId);
+@@ -417,9 +448,44 @@ export class SorobanHelper {
+     }
+   }
+ 
++  /**
++   * @param opts.allowRestore - when the simulation needs a footprint restore, sign and send the
++   *   restore transaction first (the bot's default). The fill-guard route passes false: a
++   *   restore is a separate transaction that the guard does not cover, so it is refused there.
++   */
++  /**
++   * Read the on-chain outcome of an earlier transaction. NOT_FOUND is not proof of failure: the
++   * transaction may still land, or the RPC may no longer keep it.
++   */
++  async getTransactionOutcome(
++    txHash: string
++  ): Promise<{ status: 'SUCCESS' | 'FAILED' | 'NOT_FOUND' | 'UNVERIFIED'; ledger?: number; latestLedgerCloseTime?: number; returnValue?: xdr.ScVal }> {
++    const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
++    const res: any = await stellarRpc.getTransaction(txHash);
++    if (res.status === 'SUCCESS' || res.status === 'FAILED') {
++      // The SDK sets res.txHash from our own request argument, so it proves nothing. Only the
++      // reply's envelope, hashed for the configured network, shows which transaction this is.
++      // Missing, undecodable or different: the outcome stays unknown and the block stays.
++      if (!replyIsForHash(res, txHash, this.network.passphrase)) {
++        return { status: 'UNVERIFIED' };
++      }
++      if (res.status === 'SUCCESS') {
++        return { status: 'SUCCESS', ledger: res.ledger, latestLedgerCloseTime: res.latestLedgerCloseTime, returnValue: res.returnValue };
++      }
++      return { status: 'FAILED', ledger: res.ledger };
++    }
++    return { status: 'NOT_FOUND' };
++  }
++
+   async submitTransaction<T>(
+     operation: string,
+-    keypair: Keypair
++    keypair: Keypair,
++    opts: {
++      allowRestore?: boolean;
++      // Called with the final transaction's hash right before it is broadcast. If it throws, nothing
++      // is sent. The guarded route uses it to persist the intent before the network can see it.
++      onBeforeSend?: (txHash: string) => void | Promise<void>;
++    } = {}
+   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
+     const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
+ 
+@@ -450,6 +516,11 @@ export class SorobanHelper {
+     let simResult = await stellarRpc.simulateTransaction(tx);
+ 
+     if (rpc.Api.isSimulationRestore(simResult)) {
++      if (opts.allowRestore === false) {
++        throw new Error(
++          'simulation requires a footprint restore; not sending a restore or the transaction on this route'
++        );
++      }
+       logger.info('Simulation ran into expired entries. Attempting to restore.');
+       account = await stellarRpc.getAccount(keypair.publicKey());
+       const fee = Number(simResult.restorePreamble.minResourceFee) + 1000;
+@@ -476,7 +547,7 @@ export class SorobanHelper {
+     if (rpc.Api.isSimulationSuccess(simResult)) {
+       let assembledTx = rpc.assembleTransaction(tx, simResult).build();
+       assembledTx.sign(keypair);
+-      return await this.sendTransaction(assembledTx);
++      return await this.sendTransaction(assembledTx, opts.onBeforeSend);
+     } else {
+       const error = parseError(simResult);
+       logger.error(`Tx failed to simlate: ${ContractErrorType[error.type]}`);
+@@ -485,42 +556,103 @@ export class SorobanHelper {
+   }
+ 
+   private async sendTransaction(
+-    transaction: Transaction
++    transaction: Transaction,
++    onBeforeSend?: (txHash: string) => void | Promise<void>
+   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
+-    logger.info(`Submitting transaction: ${Buffer.from(transaction.hash()).toString('hex')}`);
++    const hash = Buffer.from(transaction.hash()).toString('hex');
++    logger.info(`Submitting transaction: ${hash}`);
+     const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
+-    let txResponse = await stellarRpc.sendTransaction(transaction);
+-    if (txResponse.status === 'TRY_AGAIN_LATER') {
+-      await new Promise((resolve) => setTimeout(resolve, 4000));
++    if (onBeforeSend) {
++      await onBeforeSend(hash); // a throw here aborts before anything is broadcast
++    }
++    // From the first send on, a transport failure leaves the outcome unknown: the request may have
++    // reached the network. Callers that must not repeat the transaction check for this error.
++    let txResponse;
++    try {
+       txResponse = await stellarRpc.sendTransaction(transaction);
++      if (txResponse.status === 'TRY_AGAIN_LATER') {
++        await new Promise((resolve) => setTimeout(resolve, 4000));
++        txResponse = await stellarRpc.sendTransaction(transaction);
++      }
++    } catch (e: any) {
++      logger.error(`Transaction send outcome unknown (transport error): ${hash}`);
++      throw new SendOutcomeUnknownError(
++        hash,
++        `transport error while sending: ${sanitizeTransportMessage(e?.message ?? e)}`
++      );
+     }
+     let submitStartTime = Date.now();
+ 
++    // The RPC must answer for the transaction we signed; otherwise nothing it says is about our fill.
++    if (txResponse?.hash !== hash) {
++      logger.error(`RPC answered for a different hash than ${hash}`);
++      throw new SendOutcomeUnknownError(hash, 'RPC answered for a different transaction hash');
++    }
++    if (txResponse.status === 'DUPLICATE') {
++      logger.error(`Transaction already submitted (DUPLICATE): ${hash}`);
++      throw new SendOutcomeUnknownError(hash, 'RPC answered DUPLICATE');
++    }
+     if (txResponse.status !== 'PENDING') {
+-      const error = parseError(txResponse);
+-      logger.error(
+-        `Transaction failed to send: Tx Hash: ${txResponse.hash} Error Result XDR: ${txResponse.errorResult?.toXDR('base64')} Parsed Error: ${ContractErrorType[error.type]}`
+-      );
+-      throw error;
++      if (txResponse.status !== 'ERROR' && txResponse.status !== 'TRY_AGAIN_LATER') {
++        // An unknown send status proves nothing about whether the transaction was accepted.
++        throw new SendOutcomeUnknownError(hash, 'unexpected sendTransaction status');
++      }
++      // ERROR / TRY_AGAIN_LATER: the RPC did not accept this exact transaction, so it cannot apply.
++      let error: any;
++      try {
++        error = parseError(txResponse);
++        logger.error(
++          `Transaction failed to send: Tx Hash: ${txResponse.hash} Error Result XDR: ${txResponse.errorResult?.toXDR('base64')} Parsed Error: ${ContractErrorType[error.type]}`
++        );
++      } catch (parseErr: any) {
++        error = error ?? new Error(`transaction rejected by the RPC (${txResponse.status})`);
++        logger.error(`Transaction rejected by the RPC (${txResponse.status}): ${hash}`);
++      }
++      throw markDefinitiveSendFailure(error, hash, 'rejected');
+     }
+-    let get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
+-    while (get_tx_response.status === 'NOT_FOUND' && Date.now() - submitStartTime < 12000) {
+-      await new Promise((resolve) => setTimeout(resolve, 500));
+-      get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
++    let get_tx_response;
++    try {
++      get_tx_response = await stellarRpc.getTransaction(hash);
++      while (get_tx_response.status === 'NOT_FOUND' && Date.now() - submitStartTime < 12000) {
++        await new Promise((resolve) => setTimeout(resolve, 500));
++        get_tx_response = await stellarRpc.getTransaction(hash);
++      }
++    } catch (e: any) {
++      logger.error(`Transaction outcome unknown (transport error while polling): ${txResponse.hash}`);
++      throw new SendOutcomeUnknownError(
++        hash,
++        `transport error while polling: ${sanitizeTransportMessage(e?.message ?? e)}`
++      );
+     }
+ 
+     if (get_tx_response.status === 'NOT_FOUND') {
+       logger.error(`Transaction not found: ${txResponse.hash}`);
+-      throw new Error('Transaction not found');
++      // Message kept as upstream; the type tells callers the transaction may still land later.
++      throw new SendOutcomeUnknownError(hash, 'still NOT_FOUND after the wait', 'Transaction not found');
+     }
+ 
++    if (get_tx_response.status !== 'SUCCESS' && get_tx_response.status !== 'FAILED') {
++      // Neither SUCCESS nor FAILED: not proof of anything, keep the outcome unknown.
++      throw new SendOutcomeUnknownError(hash, 'unexpected getTransaction status');
++    }
++    // The SDK echoes our requested hash; only the reply's own envelope identifies the transaction.
++    if (!replyIsForHash(get_tx_response, hash, this.network.passphrase)) {
++      logger.error(`getTransaction reply envelope does not match ${hash}; outcome unknown`);
++      throw new SendOutcomeUnknownError(hash, 'reply envelope missing or for another transaction');
++    }
+     if (get_tx_response.status !== 'SUCCESS') {
+-      const error = parseError(get_tx_response);
+-      logger.error(
+-        `Tx Failed: ${ContractErrorType[error.type]}, Error Result XDR: ${get_tx_response.resultXdr.toXDR('base64')}`
+-      );
+-
+-      throw error;
++      // FAILED on chain for the hash we polled: the transaction was not applied.
++      let error: any;
++      try {
++        error = parseError(get_tx_response);
++        logger.error(
++          `Tx Failed: ${ContractErrorType[error.type]}, Error Result XDR: ${get_tx_response.resultXdr?.toXDR('base64')}`
++        );
++      } catch (parseErr: any) {
++        error = error ?? new Error('transaction FAILED on chain');
++        logger.error(`Tx Failed on chain: ${hash}`);
++      }
++      throw markDefinitiveSendFailure(error, hash, 'failed');
+     }
+     logger.info(
+       'Transaction successfully submitted: ' +
+diff --git a/test/bidder_submitter_fill_guard.test.ts b/test/bidder_submitter_fill_guard.test.ts
+new file mode 100644
+index 0000000..b0dc223
+--- /dev/null
++++ b/test/bidder_submitter_fill_guard.test.ts
+@@ -0,0 +1,412 @@
++import { Auction, FixedMath, PoolContractV2, Positions, Request, RequestType } from '@blend-capital/blend-sdk';
++import { Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
++import { AuctionFill, calculateAuctionFill } from '../src/auction';
++import { AuctionBid, BidderSubmissionType, BidderSubmitter } from '../src/bidder_submitter';
++import { AuctionEntry, AuctionType, AuctioneerDatabase } from '../src/utils/db';
++import { buildGuardedFillOperation } from '../src/utils/guarded_fill_route';
++import { SorobanHelper } from '../src/utils/soroban_helper';
++import { markDefinitiveSendFailure, SendOutcomeUnknownError } from '../src/utils/send_outcome';
++import { APP_CONFIG } from '../src/utils/config.js';
++import { inMemoryAuctioneerDb, mockPool } from './helpers/mocks';
++
++jest.mock('../src/utils/db');
++jest.mock('../src/utils/soroban_helper');
++jest.mock('../src/auction');
++jest.mock('../src/utils/notifier');
++import { sendNotification } from '../src/utils/notifier';
++jest.mock('../src/filler');
++jest.mock('../src/utils/guarded_fill_route', () => {
++  const actual = jest.requireActual('../src/utils/guarded_fill_route');
++  return { ...actual, buildGuardedFillOperation: jest.fn() };
++});
++jest.mock('@stellar/stellar-sdk', () => {
++  const actual = jest.requireActual('@stellar/stellar-sdk');
++  return {
++    ...actual,
++    rpc: {
++      ...actual.rpc,
++      Server: jest.fn().mockImplementation(() => ({
++        getLatestLedger: jest.fn().mockResolvedValue({ sequence: 999 }),
++      })),
++    },
++  };
++});
++
++const fillerPubkey = 'GDMDYVZ7CQC2HLP3VONMAXQPGIQDNDQHQWLJZ7YTDGXUM32DVKOQHYGT';
++const GUARD = 'CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD';
++jest.mock('../src/utils/config.js', () => ({
++  APP_CONFIG: {
++    rpcURL: 'http://localhost:8000/rpc',
++    networkPassphrase: 'Public Global Stellar Network ; September 2015',
++    interestFillerAddress: '',
++    fillGuardAddress: 'CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD',
++    fillGuardToleranceBps: 150,
++    fillGuardAllowUnguardedFallback: false,
++    fillerKeypair: require('@stellar/stellar-sdk').Keypair.fromPublicKey(
++      'GDMDYVZ7CQC2HLP3VONMAXQPGIQDNDQHQWLJZ7YTDGXUM32DVKOQHYGT'
++    ),
++    pools: [
++      {
++        poolAddress: 'CBP7NO6F7FRDHSOFQBT2L2UWYIZ2PU76JKVRYAQTG3KZSQLYAOKIF2WB',
++        primaryAsset: 'USD',
++        minPrimaryCollateral: 1000000000n,
++        minHealthFactor: 1.1,
++        defaultProfitPct: 0.05,
++        forceFill: true,
++        supportedBid: ['*'],
++        supportedLot: ['*'],
++      },
++    ],
++  },
++}));
++jest.mock('../src/utils/logger.js', () => ({ logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() } }));
++
++describe('BidderSubmitter with fillGuardAddress configured', () => {
++  const helper = new SorobanHelper() as jest.Mocked<SorobanHelper>;
++  helper.network = { rpc: 'test-rpc', passphrase: 'test-pass', opts: { allowHttp: true } };
++  (SorobanHelper as jest.MockedClass<typeof SorobanHelper>).mockReturnValue(helper);
++  const calcFill = calculateAuctionFill as jest.MockedFunction<typeof calculateAuctionFill>;
++  const buildGuarded = buildGuardedFillOperation as jest.MockedFunction<typeof buildGuardedFillOperation>;
++
++  const borrower = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 9)).publicKey();
++  const auction = new Auction(borrower, AuctionType.Liquidation, {
++    bid: new Map([['USD', 1000n]]),
++    lot: new Map([['USD', 2000n]]),
++    block: 800,
++  });
++  const fillReq: Request = { request_type: RequestType.FillUserLiquidationAuction, address: borrower, amount: 50n };
++  const bid = (type = AuctionType.Liquidation): AuctionBid => ({
++    type: BidderSubmissionType.BID,
++    auctionEntry: {
++      pool_id: mockPool.id, user_id: borrower, auction_type: type, filler: fillerPubkey, start_block: 800, fill_block: 1000,
++    } as AuctionEntry,
++  });
++  const planned = (requests: Request[]): AuctionFill => ({ percent: 50, block: 1000, bidValue: 1, lotValue: 2, requests });
++  let submitter: BidderSubmitter;
++  let db: AuctioneerDatabase;
++  const u32map = (o: Record<number, bigint>) =>
++    xdr.ScVal.scvMap(
++      Object.entries(o).map(([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvU32(Number(k)), val: nativeToScVal(v, { type: 'i128' }) }))
++    );
++  const positionsScVal = (c: Record<number, bigint>, l: Record<number, bigint>) =>
++    xdr.ScVal.scvMap([
++      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('collateral'), val: u32map(c) }),
++      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('liabilities'), val: u32map(l) }),
++      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('supply'), val: u32map({}) }),
++    ]);
++  const beforePositions = Positions.fromScVal(positionsScVal({ 0: 100n }, { 1: 10n }));
++
++  beforeEach(() => {
++    jest.clearAllMocks();
++    db = inMemoryAuctioneerDb();
++    submitter = new BidderSubmitter(db);
++    submitter.addSubmission = jest.fn();
++    helper.loadAuction.mockResolvedValue(auction);
++    helper.submitTransaction.mockResolvedValue({ ledger: 1000, txHash: 'h', latestLedgerCloseTime: 1 } as any);
++    buildGuarded.mockResolvedValue({
++      operation: 'GUARDED_OP',
++      envelope: {
++        pool: mockPool.id, borrower: 'G', expectedAuctionBlock: 800, maxLedger: 1005, fillPercent: 50,
++        collateralBounds: new Map([[0, { min: 1n, max: 2n }]]), liabilityBounds: new Map(),
++      },
++      snapshot: { ledger: 999, before: beforePositions, expectedAfter: beforePositions, auctionBlock: 800 },
++      expected: { collateral: new Map([[0, 1000n]]), liabilities: new Map([[1, 500n]]), supply: new Map() },
++    });
++    helper.submitTransaction.mockResolvedValue({
++      ledger: 1000, txHash: 'h', latestLedgerCloseTime: 1, returnValue: positionsScVal({ 0: 1100n }, { 1: 510n }),
++    } as any);
++  });
++
++  it('sends a single user-liquidation fill through guarded_fill, without restore, and never auto-unwinds', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(buildGuarded).toHaveBeenCalledWith(helper, {
++      guardAddress: GUARD, poolId: mockPool.id, filler: fillerPubkey, borrower,
++      fillPercent: 50, nextLedger: 1000, toleranceBps: 150,
++      plannedAuction: { block: 800, bid: auction.data.bid, lot: auction.data.lot },
++    });
++    expect(helper.submitTransaction).toHaveBeenCalledWith(
++      'GUARDED_OP',
++      expect.anything(),
++      expect.objectContaining({ allowRestore: false, onBeforeSend: expect.any(Function) })
++    );
++    expect(helper.loadUser).not.toHaveBeenCalled(); // no cached position on the guarded path
++    // guarded fills are recorded apart, as an estimate, and never unwound from the old quote
++    expect(submitter.addSubmission).not.toHaveBeenCalled();
++    expect(db.setFilledAuctionEntry).not.toHaveBeenCalled();
++    expect(db.setGuardedFillEntry).toHaveBeenCalledWith(
++      expect.objectContaining({ tx_hash: 'h', reconciliation: 'consistent_with_simulation', est_bid_total: 1, est_lot_total: 2 })
++    );
++  });
++
++  it('records "differs" when the observed mix is not the simulated one, and does not unwind', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    helper.submitTransaction.mockResolvedValue({
++      ledger: 1000, txHash: 'h2', latestLedgerCloseTime: 1, returnValue: positionsScVal({ 0: 1080n }, { 1: 510n }),
++    } as any);
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(submitter.addSubmission).not.toHaveBeenCalled();
++    expect(db.setGuardedFillEntry).toHaveBeenCalledWith(expect.objectContaining({ tx_hash: 'h2', reconciliation: 'differs' }));
++  });
++
++  it('records "indeterminate" when guarded_fill returned no positions', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    helper.submitTransaction.mockResolvedValue({ ledger: 1000, txHash: 'h3', latestLedgerCloseTime: 1 } as any);
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(submitter.addSubmission).not.toHaveBeenCalled();
++    expect(db.setGuardedFillEntry).toHaveBeenCalledWith(expect.objectContaining({ tx_hash: 'h3', reconciliation: 'indeterminate' }));
++  });
++
++  it('a malformed return value after a successful send is indeterminate, keeps the hash and is never retried', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    helper.submitTransaction.mockResolvedValue({
++      ledger: 1000, txHash: 'h4', latestLedgerCloseTime: 1, returnValue: xdr.ScVal.scvU32(7),
++    } as any);
++    expect(await submitter.submit(bid())).toBe(true); // acknowledged: the queue will not resend the fill
++    expect(helper.submitTransaction).toHaveBeenCalledTimes(1);
++    expect(db.setGuardedFillEntry).toHaveBeenCalledWith(
++      expect.objectContaining({ tx_hash: 'h4', reconciliation: 'indeterminate', observed_deltas: null })
++    );
++    expect(submitter.addSubmission).not.toHaveBeenCalled();
++  });
++
++  it('a failure to record after a successful send is still acknowledged (no resend)', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    (db.setGuardedFillEntry as jest.Mock).mockImplementation(() => {
++      throw new Error('disk full');
++    });
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(helper.submitTransaction).toHaveBeenCalledTimes(1);
++  });
++
++  it('sends nothing for a user-liquidation fill with extra health-factor requests (fail closed)', async () => {
++    const repay: Request = { request_type: RequestType.Repay, address: 'CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75', amount: FixedMath.toFixed(1, 7) };
++    calcFill.mockResolvedValue(planned([fillReq, repay]));
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(buildGuarded).not.toHaveBeenCalled();
++    expect(helper.submitTransaction).not.toHaveBeenCalled();
++    expect(sendNotification).toHaveBeenCalledWith(expect.stringContaining('nothing sent'), expect.anything());
++  });
++
++  it('sends nothing when the single request is not the planned fill', async () => {
++    calcFill.mockResolvedValue(planned([{ ...fillReq, amount: 40n }]));
++    expect(await submitter.submit(bid())).toBe(true);
++    expect(helper.submitTransaction).not.toHaveBeenCalled();
++  });
++
++  it('keeps pool.submit for a bad-debt auction (outside the guard, labeled unguarded)', async () => {
++    const bd: Request = { ...fillReq, request_type: RequestType.FillBadDebtAuction };
++    calcFill.mockResolvedValue(planned([bd]));
++    expect(await submitter.submit(bid(AuctionType.BadDebt))).toBe(true);
++    expect(buildGuarded).not.toHaveBeenCalled();
++    expect(helper.submitTransaction).toHaveBeenCalledWith(
++      new PoolContractV2(mockPool.id).submit({ from: fillerPubkey, spender: fillerPubkey, to: fillerPubkey, requests: [bd] }),
++      expect.anything()
++    );
++  });
++
++  it('sends nothing when the guarded fill cannot be built (fails closed)', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    buildGuarded.mockRejectedValue(new Error('could not read a consistent snapshot; not sending'));
++    expect(await submitter.submit(bid())).toBe(false);
++    expect(helper.submitTransaction).not.toHaveBeenCalled();
++  });
++
++  it('propagates a refused restore on the guarded route instead of sending it', async () => {
++    calcFill.mockResolvedValue(planned([fillReq]));
++    helper.submitTransaction.mockRejectedValue(new Error('simulation requires a footprint restore; not sending'));
++    expect(await submitter.submit(bid())).toBe(false);
++    expect(submitter.addSubmission).not.toHaveBeenCalled();
++  });
++
++  describe('indeterminate send (Dot, review 6469169306)', () => {
++    const sendThen = (hash: string, fail: Error | null) =>
++      helper.submitTransaction.mockImplementation(async (_op: string, _kp: any, opts: any) => {
++        await opts.onBeforeSend(hash); // the bot persists the intent before broadcast
++        if (fail) throw fail;
++        return { ledger: 1000, txHash: hash, latestLedgerCloseTime: 1 } as any;
++      });
++
++    it('PENDING then NOT_FOUND until timeout: blocks, keeps the hash, and a late SUCCESS never gets a second transaction', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hP', new SendOutcomeUnknownError('hP', 'still NOT_FOUND after the wait', 'Transaction not found'));
++      expect(await submitter.submit(bid())).toBe(true); // acknowledged: no queue retry
++      expect(db.setGuardedFillEntry).toHaveBeenCalledWith(expect.objectContaining({ tx_hash: 'hP', reconciliation: 'pending_send' }));
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hP', 'send_outcome_unknown', expect.any(String));
++      expect(sendNotification).toHaveBeenCalledWith(expect.stringContaining('hP'), expect.anything());
++
++      // next round: the row blocks; the transaction landed late
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue({ tx_hash: 'hP', pool_id: mockPool.id, user_id: borrower });
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'SUCCESS', ledger: 1003 });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(helper.submitTransaction).toHaveBeenCalledTimes(1); // no second transaction
++      expect(buildGuarded).toHaveBeenCalledTimes(1);
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hP', 'indeterminate', expect.stringContaining('SUCCESS'));
++    });
++
++    it('still NOT_FOUND on the next round keeps the block (nothing is built or sent)', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue({ tx_hash: 'hQ', pool_id: mockPool.id, user_id: borrower });
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'NOT_FOUND' });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(buildGuarded).not.toHaveBeenCalled();
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++    });
++
++    it('an UNVERIFIED reply (envelope missing or for another transaction) keeps the block (round 6)', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue({ tx_hash: 'hU', pool_id: mockPool.id, user_id: borrower });
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'UNVERIFIED' });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(buildGuarded).not.toHaveBeenCalled();
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++      expect(db.setGuardedFillStatus).not.toHaveBeenCalledWith('hU', 'send_failed', expect.anything());
++      expect(db.setGuardedFillStatus).not.toHaveBeenCalledWith('hU', 'indeterminate', expect.anything());
++    });
++
++    it('an RPC error while resolving keeps the block', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue({ tx_hash: 'hR', pool_id: mockPool.id, user_id: borrower });
++      helper.getTransactionOutcome.mockRejectedValue(new Error('rpc down'));
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++    });
++
++    it('a transport error after send is blocked the same way (no retry)', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hT', new SendOutcomeUnknownError('hT', 'transport error while sending: socket hang up'));
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hT', 'send_outcome_unknown', expect.stringContaining('transport'));
++      expect(submitter.addSubmission).not.toHaveBeenCalled();
++    });
++
++    it('an earlier hash proven FAILED on chain allows a new plan', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue({ tx_hash: 'hF', pool_id: mockPool.id, user_id: borrower });
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'FAILED', ledger: 1001 });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hF', 'send_failed', expect.any(String));
++      expect(helper.submitTransaction).toHaveBeenCalledTimes(1); // replanned and sent once
++    });
++
++    it('a failure before broadcast writes no row and lets the queue replan', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      helper.submitTransaction.mockRejectedValue(new Error('simulation failed'));
++      expect(await submitter.submit(bid())).toBe(false); // retry allowed: nothing reached the network
++      expect(db.setGuardedFillEntry).not.toHaveBeenCalled();
++      expect(db.setGuardedFillStatus).not.toHaveBeenCalled();
++    });
++
++    it('a definitive failure after broadcast marks the row send_failed and lets the queue replan', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hX', markDefinitiveSendFailure(new Error('Tx Failed'), 'hX', 'failed'));
++      expect(await submitter.submit(bid())).toBe(false);
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hX', 'send_failed', expect.stringContaining('Tx Failed'));
++    });
++
++    it('if persisting the intent fails, nothing is broadcast', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      (db.setGuardedFillEntry as jest.Mock).mockImplementation(() => {
++        throw new Error('disk full');
++      });
++      const broadcast = jest.fn();
++      helper.submitTransaction.mockImplementation(async (_op: string, _kp: any, opts: any) => {
++        await opts.onBeforeSend('hD'); // throws: the real helper aborts before sendTransaction
++        broadcast();
++        return { ledger: 1000, txHash: 'hD', latestLedgerCloseTime: 1 } as any;
++      });
++      expect(await submitter.submit(bid())).toBe(false);
++      expect(broadcast).not.toHaveBeenCalled();
++    });
++  });
++  describe('round 5 (Dot, review 6469591177)', () => {
++    const cfg = APP_CONFIG as any;
++    const saved = { addr: cfg.fillGuardAddress, fallback: cfg.fillGuardAllowUnguardedFallback };
++    afterEach(() => {
++      cfg.fillGuardAddress = saved.addr;
++      cfg.fillGuardAllowUnguardedFallback = saved.fallback;
++    });
++    const sendThen = (hash: string, fail: unknown) =>
++      helper.submitTransaction.mockImplementation(async (_op: string, _kp: any, opts: any) => {
++        await opts?.onBeforeSend?.(hash);
++        if (fail) throw fail;
++        return { ledger: 1000, txHash: hash, latestLedgerCloseTime: 1 } as any;
++      });
++    const hfReq: Request = { request_type: RequestType.Repay, address: 'USD', amount: 5n };
++    const pendingRow = { tx_hash: 'hPend', pool_id: mockPool.id, user_id: borrower };
++
++    it('a pending guarded fill blocks the explicit unguarded fallback route (no second transaction)', async () => {
++      cfg.fillGuardAllowUnguardedFallback = true;
++      calcFill.mockResolvedValue(planned([fillReq, hfReq])); // would take the unguarded fallback
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(pendingRow);
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'NOT_FOUND' });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++    });
++
++    it('a pending guarded fill blocks the legacy route after the guard is switched off', async () => {
++      cfg.fillGuardAddress = '';
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(pendingRow);
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'NOT_FOUND' });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++    });
++
++    it('a late SUCCESS still blocks a new legacy attempt in that round (guard off)', async () => {
++      cfg.fillGuardAddress = '';
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(pendingRow);
++      helper.getTransactionOutcome.mockResolvedValue({ status: 'SUCCESS', ledger: 1004 });
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(helper.submitTransaction).not.toHaveBeenCalled();
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hPend', 'indeterminate', expect.stringContaining('SUCCESS'));
++    });
++
++    it('unrelated auction types are not blocked by a pending user-liquidation fill', async () => {
++      const bd: Request = { request_type: RequestType.FillBadDebtAuction, address: borrower, amount: 50n };
++      calcFill.mockResolvedValue(planned([bd]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(pendingRow);
++      helper.submitTransaction.mockResolvedValue({ ledger: 1000, txHash: 'hBD', latestLedgerCloseTime: 1 } as any);
++      expect(await submitter.submit(bid(AuctionType.BadDebt))).toBe(true);
++      expect(db.getBlockingGuardedFill).not.toHaveBeenCalled();
++      expect(helper.submitTransaction).toHaveBeenCalledTimes(1);
++    });
++
++    it('a generic error after the intent is persisted stays unknown (no send_failed, no retry)', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hG', new TypeError('cannot read properties of undefined (reading resultXdr)'));
++      expect(await submitter.submit(bid())).toBe(true); // acknowledged: the queue will not rebuild the fill
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hG', 'send_outcome_unknown', expect.stringContaining('error after send'));
++      expect(db.setGuardedFillStatus).not.toHaveBeenCalledWith('hG', 'send_failed', expect.anything());
++    });
++
++    it('a definitive failure marked for another hash is not proof for this one (stays unknown)', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hMine', markDefinitiveSendFailure(new Error('Tx Failed'), 'hOther', 'failed'));
++      expect(await submitter.submit(bid())).toBe(true);
++      expect(db.setGuardedFillStatus).toHaveBeenCalledWith('hMine', 'send_outcome_unknown', expect.any(String));
++      expect(db.setGuardedFillStatus).not.toHaveBeenCalledWith('hMine', 'send_failed', expect.anything());
++    });
++
++    it('transport details are sanitized before they are persisted or notified', async () => {
++      calcFill.mockResolvedValue(planned([fillReq]));
++      (db.getBlockingGuardedFill as jest.Mock).mockReturnValue(undefined);
++      sendThen('hS', new Error('fetch failed https://u:p@rpc.provider.example/FAKE_PATH_TOKEN?key=FAKE_QUERY_VALUE'));
++      expect(await submitter.submit(bid())).toBe(true);
++      const persisted = (db.setGuardedFillStatus as jest.Mock).mock.calls.map((c: any[]) => String(c[2])).join(' ');
++      const notified = (sendNotification as jest.Mock).mock.calls.map((c: any[]) => String(c[0])).join(' ');
++      for (const text of [persisted, notified]) {
++        expect(text).toContain('https://rpc.provider.example');
++        for (const leaked of ['u:p@', 'FAKE_PATH_TOKEN', 'FAKE_QUERY_VALUE']) expect(text).not.toContain(leaked);
++      }
++    });
++  });
++});
+diff --git a/test/guarded_fill_route.test.ts b/test/guarded_fill_route.test.ts
+new file mode 100644
+index 0000000..6e005af
+--- /dev/null
++++ b/test/guarded_fill_route.test.ts
+@@ -0,0 +1,282 @@
++import { PoolContractV2, Positions, Request, RequestType } from '@blend-capital/blend-sdk';
++import { Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
++import { validateAppConfig } from '../src/utils/config';
++import { AuctionType } from '../src/utils/db';
++import { OPEN_UPPER_BOUND } from '../src/utils/fill_guard';
++import {
++  FILL_GUARD_LEDGER_WINDOW,
++  FillSimulator,
++  SNAPSHOT_ATTEMPTS,
++  buildGuardedFillOperation,
++  chooseGuardRoute,
++  envelopeToCliJson,
++  fillGuardAddressError,
++  poolSubmitOperation,
++  reconcileExecution,
++} from '../src/utils/guarded_fill_route';
++
++const GUARD = 'CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD';
++const POOL = 'CBP7NO6F7FRDHSOFQBT2L2UWYIZ2PU76JKVRYAQTG3KZSQLYAOKIF2WB';
++const BORROWER = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1)).publicKey();
++const FILLER = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 2)).publicKey();
++
++const fill = (pct = 50): Request => ({
++  request_type: RequestType.FillUserLiquidationAuction,
++  address: BORROWER,
++  amount: BigInt(pct),
++});
++const m = (o: Record<number, bigint>) => new Map(Object.entries(o).map(([k, v]) => [Number(k), v]));
++const tree = (x: unknown): any =>
++  JSON.parse(JSON.stringify(x, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
++
++describe('chooseGuardRoute', () => {
++  const extra: Request = { request_type: RequestType.Repay, address: 'CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA', amount: 10n };
++  it('uses the guard only for a single planned user-liquidation fill', () => {
++    expect(chooseGuardRoute(GUARD, AuctionType.Liquidation, [fill()], BORROWER, 50)).toEqual({ kind: 'guard' });
++  });
++  it('keeps the existing path when the guard is off', () => {
++    for (const addr of [undefined, '']) {
++      expect(chooseGuardRoute(addr, AuctionType.Liquidation, [fill()], BORROWER, 50).kind).toBe('legacy');
++    }
++  });
++  it('labels interest and bad-debt auctions as outside the guard (legacy, unguarded)', () => {
++    for (const t of [AuctionType.Interest, AuctionType.BadDebt]) {
++      expect(chooseGuardRoute(GUARD, t, [fill()], BORROWER, 50)).toEqual({
++        kind: 'legacy',
++        reason: expect.stringContaining("outside the guard's scope"),
++      });
++    }
++  });
++  it('blocks (fails closed) a user-liquidation fill with extra health-factor requests', () => {
++    expect(chooseGuardRoute(GUARD, AuctionType.Liquidation, [fill(), extra], BORROWER, 50)).toEqual({
++      kind: 'blocked',
++      reason: expect.stringContaining('2 requests'),
++    });
++  });
++  it('blocks a request that is not the planned fill', () => {
++    for (const r of [fill(40), { ...fill(), address: FILLER }, { ...fill(), request_type: RequestType.FillBadDebtAuction }]) {
++      expect(chooseGuardRoute(GUARD, AuctionType.Liquidation, [r], BORROWER, 50).kind).toBe('blocked');
++    }
++  });
++  it('sends unguarded only when the operator explicitly allows the fallback', () => {
++    expect(chooseGuardRoute(GUARD, AuctionType.Liquidation, [fill(), extra], BORROWER, 50, true)).toEqual({
++      kind: 'legacy',
++      reason: expect.stringContaining('operator allowed unguarded fallback'),
++    });
++  });
++});
++
++describe('fillGuardAddressError', () => {
++  it('treats undefined and empty as guard off', () => {
++    expect(fillGuardAddressError(undefined)).toBeUndefined();
++    expect(fillGuardAddressError('')).toBeUndefined();
++    expect(fillGuardAddressError(GUARD)).toBeUndefined();
++  });
++  it('rejects anything that is not a C... contract', () => {
++    for (const bad of [BORROWER, 'CBAD', ' ', 7]) expect(fillGuardAddressError(bad)).toMatch(/contract/);
++  });
++});
++
++const ASSET = 'CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75';
++const assetMap = (o: Record<string, bigint>) =>
++  xdr.ScVal.scvMap(
++    Object.entries(o).map(
++      ([k, v]) => new xdr.ScMapEntry({ key: nativeToScVal(k, { type: 'address' }), val: nativeToScVal(v, { type: 'i128' }) })
++    )
++  );
++const auctionScVal = (block: number, bid: Record<string, bigint> = { [ASSET]: 1000n }, lot: Record<string, bigint> = { [ASSET]: 2000n }) =>
++  xdr.ScVal.scvMap([
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('bid'), val: assetMap(bid) }),
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('block'), val: xdr.ScVal.scvU32(block) }),
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('lot'), val: assetMap(lot) }),
++  ]);
++const u32map = (o: Record<number, bigint>) =>
++  xdr.ScVal.scvMap(
++    Object.entries(o)
++      .sort(([a], [b]) => Number(a) - Number(b))
++      .map(([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvU32(Number(k)), val: nativeToScVal(v, { type: 'i128' }) }))
++  );
++const positionsScVal = (c: Record<number, bigint>, l: Record<number, bigint>, s: Record<number, bigint> = {}) =>
++  xdr.ScVal.scvMap([
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('collateral'), val: u32map(c) }),
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('liabilities'), val: u32map(l) }),
++    new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('supply'), val: u32map(s) }),
++  ]);
++const fnName = (op: string) =>
++  tree(xdr.Operation.fromXDR(op, 'base64')).body.invoke_host_function.host_function.invoke_contract.function_name as string;
++
++type Step = { positions?: xdr.ScVal; auction?: xdr.ScVal; after?: xdr.ScVal; ledgers?: [number, number, number] };
++
++/** Fake RPC simulator: each attempt answers get_positions, get_auction, submit with given ledgers. */
++const simulator = (steps: Step[]) => {
++  const calls: string[] = [];
++  let i = 0;
++  let n = 0;
++  const s: FillSimulator & { calls: string[] } = {
++    calls,
++    simulateOperation: jest.fn(async (op: string) => {
++      const name = fnName(op);
++      calls.push(name);
++      const step = steps[Math.min(i, steps.length - 1)];
++      const ledger = (step.ledgers ?? [500, 500, 500])[n];
++      n++;
++      if (n === 3) {
++        n = 0;
++        i++;
++      }
++      if (name === 'get_positions') return { retval: step.positions!, latestLedger: ledger };
++      if (name === 'get_auction') return { retval: step.auction ?? auctionScVal(1234), latestLedger: ledger };
++      if (name === 'submit') return { retval: step.after!, latestLedger: ledger };
++      throw new Error(`unexpected ${name}`);
++    }),
++  };
++  return s;
++};
++
++describe('buildGuardedFillOperation', () => {
++  const params = {
++    guardAddress: GUARD, poolId: POOL, filler: FILLER, borrower: BORROWER,
++    fillPercent: 50, nextLedger: 1300, toleranceBps: 200,
++    plannedAuction: { block: 1234, bid: new Map([[ASSET, 1000n]]), lot: new Map([[ASSET, 2000n]]) },
++  };
++  const before = positionsScVal({ 0: 100n }, { 1: 10n }, { 2: 5n });
++  const after = positionsScVal({ 0: 2_500_000_100n }, { 1: 1_500_000_010n }, { 2: 5n });
++
++  it('reads positions, auction and the simulated fill on one ledger and wraps only the fill', async () => {
++    const s = simulator([{ positions: before, after }]);
++    const built = await buildGuardedFillOperation(s, params);
++    expect(s.calls).toEqual(['get_positions', 'get_auction', 'submit']);
++    expect(built.snapshot.ledger).toBe(500);
++    const op = tree(xdr.Operation.fromXDR(built.operation, 'base64'));
++    const inv = op.body.invoke_host_function.host_function.invoke_contract;
++    expect(inv.contract_address).toBe(GUARD);
++    expect(inv.function_name).toBe('guarded_fill');
++    expect(inv.args[0]).toEqual({ address: FILLER });
++    const env = Object.fromEntries(inv.args[1].map.map((e: any) => [e.key.symbol, e.val]));
++    expect(env.pool).toEqual({ address: POOL });
++    expect(env.borrower).toEqual({ address: BORROWER });
++    expect(env.expected_auction_block).toEqual({ u32: 1234 });
++    expect(env.max_ledger).toEqual({ u32: 1300 + FILL_GUARD_LEDGER_WINDOW });
++    expect(env.fill_percent).toEqual({ u32: 50 });
++    const bound = (e: any) => Object.fromEntries(e.val.map.map((x: any) => [x.key.symbol, x.val.i128]));
++    expect(env.collateral_bounds.map.map((e: any) => [e.key.u32, bound(e)])).toEqual([
++      [0, { min: '2450000000', max: OPEN_UPPER_BOUND.toString() }],
++    ]);
++    expect(env.liability_bounds.map.map((e: any) => [e.key.u32, bound(e)])).toEqual([[1, { min: '0', max: '1530000000' }]]);
++    expect(JSON.parse(envelopeToCliJson(built.envelope))).toEqual({
++      borrower: BORROWER,
++      collateral_bounds: { '0': { min: '2450000000', max: OPEN_UPPER_BOUND.toString() } },
++      expected_auction_block: 1234,
++      fill_percent: 50,
++      liability_bounds: { '1': { min: '0', max: '1530000000' } },
++      max_ledger: 1300 + FILL_GUARD_LEDGER_WINDOW,
++      pool: POOL,
++    });
++    // the simulated submit carried exactly the single fill request
++    const submitCall = (s.simulateOperation as jest.Mock).mock.calls.find(([o]) => fnName(o) === 'submit');
++    expect(submitCall[0]).toBe(poolSubmitOperation(POOL, FILLER, [fill()]));
++  });
++
++  it('never uses a cached position: a change between reads on different ledgers is retried', async () => {
++    // attempt 1: positions read on ledger 500, then the filler's position changed and the fill was
++    // simulated on 501; mixing them would invent a 50_000 collateral delta. Attempt 2 is consistent.
++    const changed = positionsScVal({ 0: 50_100n }, { 1: 10n }, { 2: 5n });
++    const s = simulator([
++      { positions: before, after: positionsScVal({ 0: 2_500_050_100n }, { 1: 1_500_000_010n }, { 2: 5n }), ledgers: [500, 500, 501] },
++      { positions: changed, after: positionsScVal({ 0: 2_500_050_100n }, { 1: 1_500_000_010n }, { 2: 5n }), ledgers: [502, 502, 502] },
++    ]);
++    const built = await buildGuardedFillOperation(s, params);
++    expect(built.snapshot.ledger).toBe(502);
++    expect(built.expected.collateral.get(0)).toBe(2_500_000_000n);
++    expect(s.calls.length).toBe(6);
++  });
++
++  it('fails closed after repeated inconsistent snapshots', async () => {
++    const s = simulator([{ positions: before, after, ledgers: [500, 501, 501] }]);
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/consistent snapshot/);
++    expect(s.calls.length).toBe(3 * SNAPSHOT_ATTEMPTS);
++  });
++
++  it('fails closed when the auction on that ledger is not the planned one', async () => {
++    const s = simulator([{ positions: before, after, auction: auctionScVal(1300) }]);
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/auction block 1300/);
++  });
++
++  it('fails closed when the same auction (same block) was partly filled since planning', async () => {
++    // a competitor's partial fill keeps the block but shrinks the stored bid/lot
++    const s = simulator([{ positions: before, after, auction: auctionScVal(1234, { [ASSET]: 500n }, { [ASSET]: 1000n }) }]);
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/bid\/lot changed since the fill was planned/);
++  });
++
++  it('fails closed (no operation) when the simulated fill changes supply', async () => {
++    const s = simulator([{ positions: positionsScVal({ 0: 1n }, {}, { 2: 5n }), after: positionsScVal({ 0: 1_000n }, {}, { 2: 6n }) }]);
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/supply/);
++  });
++
++  it('fails closed when the simulated fill adds no collateral', async () => {
++    const s = simulator([{ positions: positionsScVal({ 0: 1n }, {}), after: positionsScVal({ 0: 1n }, { 1: 10n }) }]);
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/min > 0/);
++  });
++
++  it('propagates a failed simulation instead of sending an unguarded fill', async () => {
++    const s = simulator([{ positions: before, after }]);
++    s.simulateOperation = jest.fn(async () => {
++      throw new Error('simulation failed: auction gone');
++    });
++    await expect(buildGuardedFillOperation(s, params)).rejects.toThrow(/simulation failed/);
++  });
++});
++
++describe('reconcileExecution', () => {
++  const beforeP = Positions.fromScVal(positionsScVal({ 0: 100n }, { 1: 10n }));
++  const planned = { collateral: m({ 0: 1000n }), liabilities: m({ 1: 500n }), supply: m({}) };
++  it('is only "consistent with the simulation" when the observed deltas equal the plan', () => {
++    const r = reconcileExecution(beforeP, planned, positionsScVal({ 0: 1100n }, { 1: 510n }));
++    expect(r.status).toBe('consistent_with_simulation');
++  });
++  it('flags a fill that landed inside the bounds but with a different mix', () => {
++    const r = reconcileExecution(beforeP, planned, positionsScVal({ 0: 1080n }, { 1: 510n }));
++    expect(r.status).toBe('differs');
++    if (r.status !== 'indeterminate') expect(r.observed.collateral.get(0)).toBe(980n);
++  });
++  it('is indeterminate when the transaction returned no positions', () => {
++    expect(reconcileExecution(beforeP, planned, undefined).status).toBe('indeterminate');
++  });
++  it('is indeterminate (does not throw) when the return value is malformed', () => {
++    const r = reconcileExecution(beforeP, planned, xdr.ScVal.scvU32(7));
++    expect(r.status).toBe('indeterminate');
++  });
++});
++
++describe('poolSubmitOperation', () => {
++  it('is the same pool.submit the bot sent before', () => {
++    const requests = [fill()];
++    expect(poolSubmitOperation(POOL, FILLER, requests)).toBe(
++      new PoolContractV2(POOL).submit({ from: FILLER, spender: FILLER, to: FILLER, requests })
++    );
++  });
++});
++
++describe('config', () => {
++  const base = () => ({
++    name: 't', rpcURL: 'http://x', networkPassphrase: 'p', backstopTokenAddress: 'a', backstopAddress: 'b',
++    usdcAddress: 'c', blndAddress: 'd', interestFillerAddress: '', workerKeypair: Keypair.random().secret(),
++    fillerKeypair: Keypair.random().secret(), pools: [],
++  });
++  it('fill guard fields are optional', () => expect(validateAppConfig(base())).toBe(true));
++  it('accepts a guard address and tolerance', () =>
++    expect(validateAppConfig({ ...base(), fillGuardAddress: GUARD, fillGuardToleranceBps: 200 })).toBe(true));
++  it('treats an empty address as guard off', () =>
++    expect(validateAppConfig({ ...base(), fillGuardAddress: '' })).toBe(true));
++  it('accepts an explicit unguarded-fallback policy', () =>
++    expect(validateAppConfig({ ...base(), fillGuardAddress: GUARD, fillGuardAllowUnguardedFallback: true })).toBe(true));
++  it('rejects a bad tolerance, address or fallback flag', () => {
++    for (const bad of [
++      { fillGuardToleranceBps: -1 }, { fillGuardToleranceBps: 10001 }, { fillGuardToleranceBps: 1.5 },
++      { fillGuardAddress: 7 }, { fillGuardAddress: 'not-a-contract' }, { fillGuardAddress: Keypair.random().publicKey() },
++      { fillGuardAllowUnguardedFallback: 'yes' },
++    ]) {
++      expect(validateAppConfig({ ...base(), ...bad })).toBe(false);
++    }
++  });
++});
+diff --git a/test/guarded_fills_db.test.ts b/test/guarded_fills_db.test.ts
+new file mode 100644
+index 0000000..58ad263
+--- /dev/null
++++ b/test/guarded_fills_db.test.ts
+@@ -0,0 +1,53 @@
++import { AuctionType } from '../src/utils/db';
++import { inMemoryAuctioneerDb } from './helpers/mocks';
++
++jest.mock('../src/utils/logger.js', () => ({ logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() } }));
++
++describe('guarded_fills table', () => {
++  const entry = {
++    tx_hash: 'abc', pool_id: 'P', filler: 'F', user_id: 'U', auction_type: AuctionType.Liquidation,
++    fill_block: 10, timestamp: 1, reconciliation: 'indeterminate' as const, detail: 'no value',
++    planned_deltas: '{"collateral":{"0":"5"},"liabilities":{},"supply":{}}', observed_deltas: null,
++    est_bid_total: 1, est_lot_total: 2, est_profit: 1,
++  };
++
++  it('stores guarded fills apart from filled_auctions, with estimates labelled est_*', () => {
++    const db = inMemoryAuctioneerDb();
++    db.setGuardedFillEntry(entry);
++    const row = (db as any).db.prepare('SELECT * FROM guarded_fills').get();
++    expect(row).toMatchObject({ tx_hash: 'abc', reconciliation: 'indeterminate', observed_deltas: null, est_lot_total: 2 });
++    expect((db as any).db.prepare('SELECT COUNT(*) AS n FROM filled_auctions').get().n).toBe(0);
++  });
++
++  it('refuses an unknown reconciliation status', () => {
++    const db = inMemoryAuctioneerDb();
++    expect(() => db.setGuardedFillEntry({ ...entry, reconciliation: 'executed' as any })).toThrow();
++  });
++
++  it('creates the table on first use for a database without it (no migration needed)', () => {
++    const db = inMemoryAuctioneerDb();
++    (db as any).db.exec('DROP TABLE guarded_fills');
++    db.setGuardedFillEntry({ ...entry, tx_hash: 'def' });
++    expect((db as any).db.prepare('SELECT tx_hash FROM guarded_fills').get().tx_hash).toBe('def');
++  });
++
++  it('blocks a pool/user while a send is pending or its outcome is unknown, and frees it when resolved', () => {
++    const db = inMemoryAuctioneerDb();
++    db.setGuardedFillEntry({ ...entry, tx_hash: 'p1', reconciliation: 'pending_send', fill_block: 0, timestamp: 0 });
++    expect(db.getBlockingGuardedFill('P', 'U')?.tx_hash).toBe('p1');
++    expect(db.getBlockingGuardedFill('P', 'other')).toBeUndefined();
++    db.setGuardedFillStatus('p1', 'send_outcome_unknown', 'still NOT_FOUND');
++    expect(db.getBlockingGuardedFill('P', 'U')?.reconciliation).toBe('send_outcome_unknown');
++    db.setGuardedFillStatus('p1', 'send_failed', 'FAILED on chain');
++    expect(db.getBlockingGuardedFill('P', 'U')).toBeUndefined();
++  });
++
++  it('a confirmed send replaces its pending row (same hash)', () => {
++    const db = inMemoryAuctioneerDb();
++    db.setGuardedFillEntry({ ...entry, tx_hash: 'p2', reconciliation: 'pending_send', fill_block: 0, timestamp: 0 });
++    db.setGuardedFillEntry({ ...entry, tx_hash: 'p2', reconciliation: 'consistent_with_simulation', fill_block: 9 });
++    const rows = (db as any).db.prepare("SELECT * FROM guarded_fills WHERE tx_hash = 'p2'").all();
++    expect(rows).toHaveLength(1);
++    expect(rows[0]).toMatchObject({ reconciliation: 'consistent_with_simulation', fill_block: 9 });
++  });
++});
+diff --git a/test/soroban_helper_restore.test.ts b/test/soroban_helper_restore.test.ts
+new file mode 100644
+index 0000000..455586f
+--- /dev/null
++++ b/test/soroban_helper_restore.test.ts
+@@ -0,0 +1,50 @@
++import { Contract, Keypair, SorobanDataBuilder, rpc, xdr } from '@stellar/stellar-sdk';
++import { SorobanHelper } from '../src/utils/soroban_helper';
++
++jest.mock('../src/utils/config.js', () => ({
++  APP_CONFIG: { rpcURL: 'http://localhost:8000/rpc', networkPassphrase: 'Test SDF Network ; September 2015' },
++}));
++jest.mock('../src/utils/logger.js', () => ({ logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() } }));
++
++// Offline only: every RPC call is a mock; nothing is signed for a real network or sent.
++const filler = Keypair.random();
++const fakeRpc = {
++  getFeeStats: jest.fn(async () => ({ sorobanInclusionFee: { p90: '100', p70: '100' } })),
++  getAccount: jest.fn(async () => ({ accountId: () => filler.publicKey(), sequenceNumber: () => '1', incrementSequenceNumber: () => {} })),
++  simulateTransaction: jest.fn(),
++  sendTransaction: jest.fn(),
++  getTransaction: jest.fn(),
++};
++jest.spyOn(rpc, 'Server').mockImplementation(() => fakeRpc as any);
++
++const op = () => new Contract('CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD').call('guarded_fill').toXDR('base64');
++
++const restoreNeeded = {
++  latestLedger: 10,
++  transactionData: new SorobanDataBuilder(),
++  restorePreamble: { minResourceFee: '1', transactionData: new SorobanDataBuilder() },
++  result: { retval: xdr.ScVal.scvVoid(), auth: [] },
++  minResourceFee: '1',
++  events: [],
++  _parsed: true,
++};
++
++describe('submitTransaction footprint restore', () => {
++  beforeEach(() => jest.clearAllMocks());
++
++  it('refuses to sign or send a restore when allowRestore is false (guarded route)', async () => {
++    fakeRpc.simulateTransaction.mockResolvedValue(restoreNeeded);
++    expect(rpc.Api.isSimulationRestore(restoreNeeded as any)).toBe(true);
++    await expect(new SorobanHelper().submitTransaction(op(), filler, { allowRestore: false })).rejects.toThrow(
++      /footprint restore/
++    );
++    expect(fakeRpc.sendTransaction).not.toHaveBeenCalled();
++  });
++
++  it('keeps the bot default: without the option a restore is attempted (sendTransaction is reached)', async () => {
++    fakeRpc.simulateTransaction.mockResolvedValue(restoreNeeded);
++    fakeRpc.sendTransaction.mockResolvedValue({ status: 'ERROR', hash: 'x', errorResult: undefined });
++    await expect(new SorobanHelper().submitTransaction(op(), filler)).rejects.toBeDefined();
++    expect(fakeRpc.sendTransaction).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/test/soroban_helper_send_outcome.test.ts b/test/soroban_helper_send_outcome.test.ts
+new file mode 100644
+index 0000000..c183692
+--- /dev/null
++++ b/test/soroban_helper_send_outcome.test.ts
+@@ -0,0 +1,213 @@
++import { Account, Contract, Keypair, SorobanDataBuilder, TransactionBuilder, rpc, xdr } from '@stellar/stellar-sdk';
++import { SorobanHelper } from '../src/utils/soroban_helper';
++import { isDefinitiveSendFailure, sanitizeTransportMessage, SendOutcomeUnknownError } from '../src/utils/send_outcome';
++
++jest.mock('../src/utils/config.js', () => ({
++  APP_CONFIG: { rpcURL: 'http://localhost:8000/rpc', networkPassphrase: 'Test SDF Network ; September 2015' },
++}));
++jest.mock('../src/utils/logger.js', () => ({ logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() } }));
++
++// Offline only: every RPC call is a mock; nothing is sent to any network.
++const filler = Keypair.random();
++const fakeRpc = {
++  getFeeStats: jest.fn(async () => ({ sorobanInclusionFee: { p90: '100', p70: '100' } })),
++  getAccount: jest.fn(async () => ({ accountId: () => filler.publicKey(), sequenceNumber: () => '1', incrementSequenceNumber: () => {} })),
++  simulateTransaction: jest.fn(),
++  sendTransaction: jest.fn(),
++  getTransaction: jest.fn(),
++};
++jest.spyOn(rpc, 'Server').mockImplementation(() => fakeRpc as any);
++const op = () => new Contract('CA4V2WKTDEFE2DDBN67VTEO2DBLLCXMPPZPY4KR7QRGNOC4JIEHFXUFD').call('guarded_fill').toXDR('base64');
++const hashOf = (tx: any) => Buffer.from(tx.hash()).toString('hex');
++const PASSPHRASE = 'Test SDF Network ; September 2015';
++// An unrelated transaction: its envelope must never count as proof for ours.
++const otherTx = (seq = '41') =>
++  new TransactionBuilder(new Account(Keypair.random().publicKey(), seq), { fee: '100', networkPassphrase: PASSPHRASE })
++    .addOperation(xdr.Operation.fromXDR(op(), 'base64'))
++    .setTimeout(30)
++    .build();
++const okResult = { toXDR: () => '' };
++const simOk = {
++  latestLedger: 10,
++  transactionData: new SorobanDataBuilder(),
++  result: { retval: xdr.ScVal.scvVoid(), auth: [] },
++  minResourceFee: '1',
++  events: [],
++  _parsed: true,
++};
++
++describe('submitTransaction send outcome', () => {
++  let clock = 0;
++  let dateSpy: jest.SpyInstance;
++  beforeEach(() => {
++    jest.clearAllMocks();
++    clock = 0;
++    dateSpy = jest.spyOn(Date, 'now').mockImplementation(() => (clock += 7000)); // the 12 s wait runs out fast
++    fakeRpc.simulateTransaction.mockResolvedValue(simOk);
++  });
++  afterEach(() => dateSpy.mockRestore()); // keep the rpc.Server mock: no test may reach a network
++
++  it('PENDING then NOT_FOUND until the wait runs out is an unknown outcome, with the hash, after onBeforeSend', async () => {
++    const order: string[] = [];
++    fakeRpc.sendTransaction.mockImplementation(async (tx: any) => {
++      order.push('send');
++      return { status: 'PENDING', hash: Buffer.from(tx.hash()).toString('hex') };
++    });
++    fakeRpc.getTransaction.mockResolvedValue({ status: 'NOT_FOUND' });
++    const err = await new SorobanHelper()
++      .submitTransaction(op(), filler, { allowRestore: false, onBeforeSend: () => void order.push('persist') })
++      .catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(err.message).toBe('Transaction not found'); // upstream message kept
++    expect(err.txHash).toMatch(/^[0-9a-f]{64}$/);
++    expect(order).toEqual(['persist', 'send']);
++    expect(fakeRpc.sendTransaction).toHaveBeenCalledTimes(1);
++  });
++
++  it('a transport error while sending is an unknown outcome', async () => {
++    fakeRpc.sendTransaction.mockRejectedValue(new Error('socket hang up'));
++    const err = await new SorobanHelper().submitTransaction(op(), filler, { allowRestore: false }).catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(err.reason).toMatch(/transport/);
++  });
++
++  it('a transport error while polling is an unknown outcome', async () => {
++    let sent = '';
++    fakeRpc.sendTransaction.mockImplementation(async (tx: any) => ({ status: 'PENDING', hash: (sent = hashOf(tx)) }));
++    fakeRpc.getTransaction.mockRejectedValue(new Error('ECONNRESET'));
++    const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(err.txHash).toBe(sent);
++  });
++
++  it('DUPLICATE is an unknown outcome (the transaction may already be in flight)', async () => {
++    fakeRpc.sendTransaction.mockResolvedValue({ status: 'DUPLICATE', hash: 'dup' });
++    const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++  });
++
++  it('an RPC rejection (ERROR) is a definitive failure, not an unknown outcome', async () => {
++    let sent = '';
++    fakeRpc.sendTransaction.mockImplementation(async (tx: any) => ({ status: 'ERROR', hash: (sent = hashOf(tx)), errorResult: undefined }));
++    const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(err).toBeDefined();
++    expect(err).not.toBeInstanceOf(SendOutcomeUnknownError);
++    expect(isDefinitiveSendFailure(err, sent)).toBe(true);
++    expect(isDefinitiveSendFailure(err, 'f'.repeat(64))).toBe(false); // only for that exact hash
++  });
++
++  it('an answer for a different hash is an unknown outcome, never a definitive failure (round 5)', async () => {
++    fakeRpc.sendTransaction.mockResolvedValue({ status: 'ERROR', hash: 'someone-else', errorResult: undefined });
++    const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(err.reason).toMatch(/different transaction hash/);
++  });
++
++  it('getTransaction FAILED whose envelope hashes to the sent tx is a definitive failure; an unexpected status is unknown', async () => {
++    let sent = '';
++    let sentEnv: xdr.TransactionEnvelope | undefined;
++    fakeRpc.sendTransaction.mockImplementation(async (tx: any) => {
++      sentEnv = tx.toEnvelope();
++      return { status: 'PENDING', hash: (sent = hashOf(tx)) };
++    });
++    fakeRpc.getTransaction.mockImplementationOnce(async () => ({ status: 'FAILED', resultXdr: okResult, envelopeXdr: sentEnv }));
++    const failed = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(failed).not.toBeInstanceOf(SendOutcomeUnknownError);
++    expect(isDefinitiveSendFailure(failed, sent)).toBe(true);
++    expect(fakeRpc.getTransaction).toHaveBeenCalledWith(sent); // polls the locally computed hash
++
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'WEIRD' });
++    const odd = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(odd).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(isDefinitiveSendFailure(odd, sent)).toBe(false);
++  });
++
++  describe('reply identity comes from the returned envelope, not the echoed hash (Dot, review 6469957265)', () => {
++    let sent = '';
++    let sentEnv: xdr.TransactionEnvelope | undefined;
++    beforeEach(() => {
++      fakeRpc.sendTransaction.mockImplementation(async (tx: any) => {
++        sentEnv = tx.toEnvelope();
++        return { status: 'PENDING', hash: (sent = hashOf(tx)) };
++      });
++    });
++
++    it.each(['FAILED', 'SUCCESS'])('%s echoing our hash but carrying another transaction\'s envelope stays unknown', async (status) => {
++      fakeRpc.getTransaction.mockImplementation(async (h: string) => ({
++        status, txHash: h, ledger: 9, resultXdr: okResult, envelopeXdr: otherTx().toEnvelope(),
++      }));
++      const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++      expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++      expect(err.txHash).toBe(sent);
++      expect(isDefinitiveSendFailure(err, sent)).toBe(false);
++    });
++
++    it.each(['FAILED', 'SUCCESS'])('%s with no envelope stays unknown', async (status) => {
++      fakeRpc.getTransaction.mockImplementation(async (h: string) => ({ status, txHash: h, ledger: 9, resultXdr: okResult }));
++      const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++      expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++      expect(isDefinitiveSendFailure(err, sent)).toBe(false);
++    });
++
++    it('SUCCESS whose envelope hashes to the sent tx returns success', async () => {
++      fakeRpc.getTransaction.mockImplementation(async () => ({
++        status: 'SUCCESS', ledger: 12, latestLedgerCloseTime: 3, resultXdr: okResult, envelopeXdr: sentEnv,
++      }));
++      const res = await new SorobanHelper().submitTransaction(op(), filler);
++      expect(res.txHash).toBe(sent);
++      expect(res.ledger).toBe(12);
++    });
++  });
++
++  it('transport messages are sanitized before they reach the error (round 5)', async () => {
++    fakeRpc.sendTransaction.mockRejectedValue(
++      new Error('connect failed https://user:pw@rpc.provider.example/v1/FAKE_PATH_TOKEN?apikey=FAKE_QUERY_VALUE')
++    );
++    const err = await new SorobanHelper().submitTransaction(op(), filler).catch((e) => e);
++    expect(err).toBeInstanceOf(SendOutcomeUnknownError);
++    expect(err.reason).toContain('https://rpc.provider.example');
++    for (const leaked of ['user:pw', 'FAKE_PATH_TOKEN', 'FAKE_QUERY_VALUE', '/v1/']) {
++      expect(err.reason).not.toContain(leaked);
++      expect(err.message).not.toContain(leaked);
++    }
++  });
++
++  it('sanitizeTransportMessage drops userinfo, path, query and key=value secrets', () => {
++    const out = sanitizeTransportMessage('GET http://a:b@host.example:8000/p/q?x=1 failed; token=FAKE_VALUE_1 password: FAKE_VALUE_2');
++    expect(out).toBe('GET http://host.example failed; token=[redacted] password=[redacted]');
++  });
++
++  it('if onBeforeSend throws, nothing is broadcast', async () => {
++    const err = await new SorobanHelper()
++      .submitTransaction(op(), filler, {
++        onBeforeSend: () => {
++          throw new Error('db write failed');
++        },
++      })
++      .catch((e) => e);
++    expect(err.message).toBe('db write failed');
++    expect(fakeRpc.sendTransaction).not.toHaveBeenCalled();
++  });
++
++  it('getTransactionOutcome accepts SUCCESS/FAILED only when the reply envelope hashes to the asked hash', async () => {
++    const h = new SorobanHelper();
++    const mine = otherTx('7');
++    const mineHash = hashOf(mine);
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'SUCCESS', ledger: 5, latestLedgerCloseTime: 1, envelopeXdr: mine.toEnvelope() });
++    expect((await h.getTransactionOutcome(mineHash)).status).toBe('SUCCESS');
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'FAILED', ledger: 6, envelopeXdr: mine.toEnvelope() });
++    expect((await h.getTransactionOutcome(mineHash)).status).toBe('FAILED');
++    // the SDK echoes the requested hash in txHash; another transaction's envelope proves nothing
++    for (const status of ['SUCCESS', 'FAILED']) {
++      fakeRpc.getTransaction.mockResolvedValueOnce({ status, ledger: 6, txHash: mineHash, envelopeXdr: otherTx().toEnvelope() });
++      expect((await h.getTransactionOutcome(mineHash)).status).toBe('UNVERIFIED');
++    }
++    // missing or undecodable envelope stays unknown
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'FAILED', ledger: 6, txHash: mineHash });
++    expect((await h.getTransactionOutcome(mineHash)).status).toBe('UNVERIFIED');
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'SUCCESS', ledger: 6, txHash: mineHash, envelopeXdr: 'not-xdr' });
++    expect((await h.getTransactionOutcome(mineHash)).status).toBe('UNVERIFIED');
++    fakeRpc.getTransaction.mockResolvedValueOnce({ status: 'NOT_FOUND' });
++    expect((await h.getTransactionOutcome(mineHash)).status).toBe('NOT_FOUND');
++  });
++});
