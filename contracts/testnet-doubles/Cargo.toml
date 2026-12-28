@@ -1,0 +1,18 @@
+# Separate workspace on purpose: the root Cargo.toml and Cargo.lock are inputs of the audited
+# guard build (docs/rebuild_set.sha256) and must not change for Testnet test doubles.
+[workspace]
+resolver = "2"
+members = ["test-backstop", "test-filler", "test-oracle"]
+
+[workspace.dependencies]
+soroban-sdk = "29"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

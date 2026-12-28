@@ -204,9 +204,9 @@ mod tests {
     use super::*;
     use soroban_sdk::{
         map,
-        testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
+        testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
         token::StellarAssetClient,
-        Error as SdkError, IntoVal, String, Symbol,
+        Error as SdkError, Event, IntoVal, String, Symbol,
     };
 
     mod blend_backstop {
@@ -705,6 +705,16 @@ mod tests {
             Err(Ok(err_code(GuardError::InvalidBounds)))
         );
 
+        // Inverted liability bounds must be rejected by pre-call validation
+        // (InvalidBounds), not only later by check_delta_map (LiabilityDeltaOutOfBounds).
+        let mut bad_liability_bounds = base.clone();
+        bad_liability_bounds.liability_bounds =
+            map![&f.env, (1u32, DeltaBound { min: 100, max: 50 })];
+        assert_eq!(
+            guard.try_guarded_fill(&f.op_a, &bad_liability_bounds),
+            Err(Ok(err_code(GuardError::InvalidBounds)))
+        );
+
         let mut non_positive_min = base;
         non_positive_min.collateral_bounds = map![
             &f.env,
@@ -719,6 +729,193 @@ mod tests {
         assert_eq!(
             guard.try_guarded_fill(&f.op_a, &non_positive_min),
             Err(Ok(err_code(GuardError::InvalidBounds)))
+        );
+    }
+
+    #[test]
+    fn check_delta_map_nonzero_bound_for_absent_reserve_rejected() {
+        // The third check_delta_map loop rejects a nonzero bound (min > 0 or max < 0)
+        // for a reserve absent from both before and after
+        // maps. This exercises the code path where a reserve appears in the bounds map
+        // but was never touched by the fill (not in before/after positions).
+        // Reserve 0 (collateral) has a positive delta at block_dif 400 and is bounded
+        // broadly, so Loop 1 passes and Loop 3 is reached for the absent reserve 5.
+        // Reserve 5 has min=1, so Loop 3 rejects because 0 < bound.min.
+        let f = setup_fixture(400); // block_dif 400: liability delta 0, collateral delta > 0
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        // Reserve index 5 is not part of this pool (which only has reserves 0,1),
+        // so it is absent from both before and after positions maps.
+        // Reserve 0 is collateral: its delta is positive at block_dif 400 and the
+        // broad [0, i128::MAX] bound lets Loop 1 pass.
+        // Reserve 5 provides a positive minimum so validate_bounds_map passes.
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block,
+            max_ledger: f.auction_block + 400,
+            fill_percent: 100,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 0,
+                        max: i128::MAX
+                    }
+                ),
+                (5u32, DeltaBound { min: 1, max: 100 })
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: i128::MAX
+                    }
+                )
+            ],
+        };
+
+        assert_eq!(
+            guard.try_guarded_fill(&f.op_a, &envelope),
+            Err(Ok(err_code(GuardError::CollateralDeltaOutOfBounds)))
+        );
+    }
+
+    #[test]
+    fn check_delta_map_nonzero_bound_for_absent_reserve_max_negative() {
+        // Isolate the absent-reserve max check: reserve 0 satisfies Loop 1, while
+        // reserve 6 is absent and has a negative maximum, so Loop 3 must reject it.
+        let f = setup_fixture(400); // block_dif 400: liability delta 0, collateral delta > 0
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        // Reserve index 6 is not part of this pool (which only has reserves 0,1),
+        // so it is absent from both before and after positions maps. Its bound has
+        // max=-1, so Loop 3 rejects because 0 > bound.max.
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block,
+            max_ledger: f.auction_block + 400,
+            fill_percent: 100,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 1,
+                        max: i128::MAX
+                    }
+                ),
+                (6u32, DeltaBound { min: -100, max: -1 })
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: i128::MAX
+                    }
+                )
+            ],
+        };
+
+        assert_eq!(
+            guard.try_guarded_fill(&f.op_a, &envelope),
+            Err(Ok(err_code(GuardError::CollateralDeltaOutOfBounds)))
+        );
+    }
+
+    #[test]
+    fn check_delta_map_liability_absent_reserve_min_positive_rejected() {
+        // Tests Loop 3 for liability bounds: absent reserve with min > 0 should be rejected.
+        // Reserve 0 (collateral) has min=1 to satisfy validate_bounds_map positive min requirement.
+        // Reserve 1 (liability) has delta 0 at block_dif 400 and passes its broad
+        // [0, i128::MAX] bound. Reserve 3 (absent, liability) has min=1, so Loop 3
+        // rejects because 0 < bound.min.
+        let f = setup_fixture(400); // block_dif 400: liability delta 0, collateral delta > 0
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block,
+            max_ledger: f.auction_block + 400,
+            fill_percent: 100,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 1,
+                        max: i128::MAX
+                    }
+                )
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: i128::MAX
+                    }
+                ),
+                (3u32, DeltaBound { min: 1, max: 100 })
+            ],
+        };
+
+        assert_eq!(
+            guard.try_guarded_fill(&f.op_a, &envelope),
+            Err(Ok(err_code(GuardError::LiabilityDeltaOutOfBounds)))
+        );
+    }
+
+    #[test]
+    fn check_delta_map_liability_absent_reserve_max_negative_rejected() {
+        // Tests Loop 3 for liability bounds: absent reserve with max < 0 should be rejected.
+        // Reserve 0 (collateral) has min=1 to satisfy validate_bounds_map positive min requirement.
+        // Reserve 1 (liability) has delta 0 at block_dif 400 and passes its broad
+        // [0, i128::MAX] bound. Reserve 3 (absent, liability) has max=-1, so Loop 3
+        // rejects because 0 > bound.max.
+        let f = setup_fixture(400); // block_dif 400: liability delta 0, collateral delta > 0
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block,
+            max_ledger: f.auction_block + 400,
+            fill_percent: 100,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 1,
+                        max: i128::MAX
+                    }
+                )
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: i128::MAX
+                    }
+                ),
+                (3u32, DeltaBound { min: -100, max: -1 })
+            ],
+        };
+
+        assert_eq!(
+            guard.try_guarded_fill(&f.op_a, &envelope),
+            Err(Ok(err_code(GuardError::LiabilityDeltaOutOfBounds)))
         );
     }
 
@@ -831,12 +1028,12 @@ mod tests {
     fn inv1_negative_missing_operator_auth_is_rejected() {
         let f = setup_fixture(200);
         let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
-        let envelope = FillEnvelope {
+        let invalid_percent = FillEnvelope {
             pool: f.pool_id.clone(),
             borrower: f.borrower.clone(),
             expected_auction_block: f.auction_block,
             max_ledger: f.auction_block + 200,
-            fill_percent: 50,
+            fill_percent: 0,
             collateral_bounds: map![
                 &f.env,
                 (
@@ -858,9 +1055,41 @@ mod tests {
                 )
             ],
         };
-        // Explicit empty auth list -> must fail auth check
-        let res = guard.mock_auths(&[]).try_guarded_fill(&f.op_a, &envelope);
-        assert!(res.is_err());
+        // fill_percent = 0 would return the typed InvalidPercent contract error if the call
+        // reached validation. Without operator auth the host must reject the call first with
+        // the auth Context/InvalidAction error, never the contract error.
+        // If the guard's own require_auth is removed (mutant M01), the unauthenticated call
+        // reaches validation and returns Err(Ok(Contract #1)), which fails this assertion.
+        let unauthorized = guard
+            .mock_auths(&[])
+            .try_guarded_fill(&f.op_a, &invalid_percent);
+        match unauthorized {
+            Err(Ok(err)) => {
+                assert!(
+                    err.is_type(soroban_sdk::xdr::ScErrorType::Context)
+                        && err.is_code(soroban_sdk::xdr::ScErrorCode::InvalidAction),
+                    "expected host auth Context/InvalidAction error, got {err:?}"
+                );
+            }
+            other => panic!(
+                "guard must reject an unauthenticated call at the host auth layer before validation, got {other:?}"
+            ),
+        }
+
+        // Control: authorizing only the guard call lets the same envelope reach validation,
+        // proving the negative result above is an auth failure and not another error.
+        let control = guard
+            .mock_auths(&[MockAuth {
+                address: &f.op_a,
+                invoke: &MockAuthInvoke {
+                    contract: &f.guard_id,
+                    fn_name: "guarded_fill",
+                    args: (&f.op_a, &invalid_percent).into_val(&f.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_guarded_fill(&f.op_a, &invalid_percent);
+        assert_eq!(control, Err(Ok(err_code(GuardError::InvalidPercent))));
     }
 
     #[test]
@@ -1124,6 +1353,87 @@ mod tests {
     }
 
     #[test]
+    fn inv7_guarded_reverts_preserves_auction_block_on_revert() {
+        // Verify that when guarded_fill rejects a mismatched expected_auction_block,
+        // it returns AuctionBlockMismatch and leaves auction, participant, and
+        // reserve state unchanged.
+        let f = setup_fixture(200);
+        let pool = blend_pool::Client::new(&f.env, &f.pool_id);
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        // A partial competitor fill shrinks lot and bid in place and preserves
+        // auction.block; execute one to also exercise a stateful sequence.
+        pool.submit(
+            &f.op_b,
+            &f.op_b,
+            &f.op_b,
+            &vec![
+                &f.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: f.borrower.clone(),
+                    amount: 60,
+                },
+            ],
+        );
+
+        let a_before = pool.get_auction(&AUCTION_TYPE_USER_LIQ, &f.borrower);
+        assert_eq!(
+            a_before.block, f.auction_block,
+            "a Blend V2 partial fill preserves auction.block"
+        );
+        let op_before = pool.get_positions(&f.op_a);
+        let borrower_before = pool.get_positions(&f.borrower);
+        let col_reserve_before = pool.get_reserve(&f.col_token_id);
+        let debt_reserve_before = pool.get_reserve(&f.debt_token_id);
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block + 200, // mismatches active auction.block
+            max_ledger: f.auction_block + 200,
+            fill_percent: 50,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 1,
+                        max: 600_0000000
+                    }
+                )
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: 300_0000000
+                    }
+                )
+            ],
+        };
+        // The guard must reject before submitting because expected_auction_block
+        // does not match the active auction.block.
+        let res = guard.try_guarded_fill(&f.op_a, &envelope);
+        assert_eq!(
+            res,
+            Err(Ok(err_code(GuardError::AuctionBlockMismatch))),
+            "guarded_fill must return AuctionBlockMismatch"
+        );
+        // Verify pool state is unchanged after the rejected call.
+        let a_after = pool.get_auction(&AUCTION_TYPE_USER_LIQ, &f.borrower);
+        assert_eq!(
+            a_before, a_after,
+            "auction state must be unchanged after guarded_fill rejection"
+        );
+        assert_eq!(op_before, pool.get_positions(&f.op_a));
+        assert_eq!(borrower_before, pool.get_positions(&f.borrower));
+        assert_eq!(col_reserve_before, pool.get_reserve(&f.col_token_id));
+        assert_eq!(debt_reserve_before, pool.get_reserve(&f.debt_token_id));
+    }
+
+    #[test]
     fn i128_delta_overflow_is_rejected_with_arithmetic_overflow() {
         // A huge pre-fill balance and an i128::MIN post-fill balance make the signed
         // collateral delta unrepresentable. The guard must fail closed with its own
@@ -1169,6 +1479,256 @@ mod tests {
         // so the previous failure is caused by the overflow, not by the bounds.
         pool.set_mode(&5u32);
         assert!(guard.try_guarded_fill(&op, &envelope).is_ok());
+    }
+
+    // Replays the README §Impact sequence against the pinned official Blend V2 pool WASM
+    // (`wasm/pool_v2.0.0.wasm`) in the test VM: a 20% fill at block_dif=110, a competing 60%
+    // fill at block_dif=112, then a 20% fill arriving at block_dif=112. The unguarded keeper
+    // transaction (`pool.submit`) still lands with a much smaller delivery; the same envelope
+    // under `guarded_fill` with bounds derived from the pre-frontrun simulation reverts with
+    // `CollateralDeltaOutOfBounds` and leaves positions and the auction untouched.
+    // Run `cargo test --workspace --offline executed_guard_vs_unguarded -- --nocapture` to
+    // print the before/after table.
+    #[test]
+    fn executed_guard_vs_unguarded_frontrun_impact() {
+        extern crate std;
+        const UNIT: i128 = 1_0000000;
+
+        // Pre-frontrun simulation: 20% fill at block_dif=110.
+        let sim = setup_fixture(110);
+        let sim_pool = blend_pool::Client::new(&sim.env, &sim.pool_id);
+        let sim_before = sim_pool.get_positions(&sim.op_a);
+        let sim_after = sim_pool.submit(
+            &sim.op_a,
+            &sim.op_a,
+            &sim.op_a,
+            &vec![
+                &sim.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: sim.borrower.clone(),
+                    amount: 20,
+                },
+            ],
+        );
+        let sim_c =
+            sim_after.collateral.get(0).unwrap_or(0) - sim_before.collateral.get(0).unwrap_or(0);
+        let sim_l =
+            sim_after.liabilities.get(1).unwrap_or(0) - sim_before.liabilities.get(1).unwrap_or(0);
+        assert_eq!(sim_c, 110 * UNIT);
+        assert_eq!(sim_l, 100 * UNIT);
+
+        // Unguarded (the defect): first fill, competitor 60% at block_dif=112, then the late 20%.
+        let u = setup_fixture(110);
+        let upool = blend_pool::Client::new(&u.env, &u.pool_id);
+        let u0 = upool.get_positions(&u.op_a);
+        let u1 = upool.submit(
+            &u.op_a,
+            &u.op_a,
+            &u.op_a,
+            &vec![
+                &u.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: u.borrower.clone(),
+                    amount: 20,
+                },
+            ],
+        );
+        let first_c = u1.collateral.get(0).unwrap_or(0) - u0.collateral.get(0).unwrap_or(0);
+        let first_l = u1.liabilities.get(1).unwrap_or(0) - u0.liabilities.get(1).unwrap_or(0);
+        assert_eq!(first_c, sim_c);
+        assert_eq!(first_l, sim_l);
+        let auc_after_first = upool.get_auction(&AUCTION_TYPE_USER_LIQ, &u.borrower);
+        assert_eq!(
+            auc_after_first.lot.get(u.col_token_id.clone()),
+            Some(800 * UNIT)
+        );
+        assert_eq!(
+            auc_after_first.bid.get(u.debt_token_id.clone()),
+            Some(400 * UNIT)
+        );
+
+        u.env.ledger().with_mut(|li| {
+            li.sequence_number += 2;
+            li.timestamp += 10;
+        });
+        assert_eq!(
+            u.env.ledger().sequence(),
+            u.auction_block + 112,
+            "block_dif must be 112 for the competitor and the late fill"
+        );
+
+        let c0 = upool.get_positions(&u.op_b);
+        let c1 = upool.submit(
+            &u.op_b,
+            &u.op_b,
+            &u.op_b,
+            &vec![
+                &u.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: u.borrower.clone(),
+                    amount: 60,
+                },
+            ],
+        );
+        let comp_c = c1.collateral.get(0).unwrap_or(0) - c0.collateral.get(0).unwrap_or(0);
+        let comp_l = c1.liabilities.get(1).unwrap_or(0) - c0.liabilities.get(1).unwrap_or(0);
+        assert_eq!(comp_c, 2_688_000_000);
+        assert_eq!(comp_l, 2_400_000_000);
+        let auc_after_comp = upool.get_auction(&AUCTION_TYPE_USER_LIQ, &u.borrower);
+        assert_eq!(
+            auc_after_comp.lot.get(u.col_token_id.clone()),
+            Some(320 * UNIT)
+        );
+        assert_eq!(
+            auc_after_comp.bid.get(u.debt_token_id.clone()),
+            Some(160 * UNIT)
+        );
+
+        // The same 20% transaction now lands through plain `pool.submit` with no guard.
+        let late0 = upool.get_positions(&u.op_a);
+        let late = upool.submit(
+            &u.op_a,
+            &u.op_a,
+            &u.op_a,
+            &vec![
+                &u.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: u.borrower.clone(),
+                    amount: 20,
+                },
+            ],
+        );
+        let late_c = late.collateral.get(0).unwrap_or(0) - late0.collateral.get(0).unwrap_or(0);
+        let late_l = late.liabilities.get(1).unwrap_or(0) - late0.liabilities.get(1).unwrap_or(0);
+        assert_eq!(late_c, 358_400_000);
+        assert_eq!(late_l, 320_000_000);
+        let col_loss = sim_c - late_c;
+        let debt_loss = sim_l - late_l;
+        assert_eq!(col_loss, 741_600_000);
+        assert_eq!(debt_loss, 680_000_000);
+        // One-decimal truncation of the relative loss: 67.4% collateral, 68.0% debt.
+        assert_eq!(col_loss * 1000 / sim_c, 674);
+        assert_eq!(debt_loss * 1000 / sim_l, 680);
+
+        // Guarded (the fix): identical sequence, envelope bounds from the pre-frontrun
+        // simulation, and the late transaction is rejected before any state change.
+        let g = setup_fixture(110);
+        let gpool = blend_pool::Client::new(&g.env, &g.pool_id);
+        let guard = BlendLiquidationFillGuardClient::new(&g.env, &g.guard_id);
+        let pre_envelope = FillEnvelope {
+            pool: g.pool_id.clone(),
+            borrower: g.borrower.clone(),
+            expected_auction_block: g.auction_block,
+            max_ledger: g.auction_block + 112,
+            fill_percent: 20,
+            collateral_bounds: map![
+                &g.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: sim_c,
+                        max: sim_c
+                    }
+                )
+            ],
+            liability_bounds: map![
+                &g.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: sim_l,
+                        max: sim_l
+                    }
+                )
+            ],
+        };
+        let g0 = gpool.get_positions(&g.op_a);
+        let g1 = guard.guarded_fill(&g.op_a, &pre_envelope);
+        let g_c = g1.collateral.get(0).unwrap_or(0) - g0.collateral.get(0).unwrap_or(0);
+        let g_l = g1.liabilities.get(1).unwrap_or(0) - g0.liabilities.get(1).unwrap_or(0);
+        assert_eq!((g_c, g_l), (sim_c, sim_l));
+
+        g.env.ledger().with_mut(|li| {
+            li.sequence_number += 2;
+            li.timestamp += 10;
+        });
+        assert_eq!(
+            g.env.ledger().sequence(),
+            g.auction_block + 112,
+            "block_dif must be 112 for the competitor and the guarded rejection"
+        );
+        let gc0 = gpool.get_positions(&g.op_b);
+        let gc1 = gpool.submit(
+            &g.op_b,
+            &g.op_b,
+            &g.op_b,
+            &vec![
+                &g.env,
+                blend_pool::Request {
+                    request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                    address: g.borrower.clone(),
+                    amount: 60,
+                },
+            ],
+        );
+        let gc_c = gc1.collateral.get(0).unwrap_or(0) - gc0.collateral.get(0).unwrap_or(0);
+        let gc_l = gc1.liabilities.get(1).unwrap_or(0) - gc0.liabilities.get(1).unwrap_or(0);
+        assert_eq!((gc_c, gc_l), (comp_c, comp_l));
+
+        let g_before = gpool.get_positions(&g.op_a);
+        let g_borrower_before = gpool.get_positions(&g.borrower);
+        let g_col_res_before = gpool.get_reserve(&g.col_token_id);
+        let g_debt_res_before = gpool.get_reserve(&g.debt_token_id);
+        let g_auc_before = gpool.get_auction(&AUCTION_TYPE_USER_LIQ, &g.borrower);
+        assert_eq!(
+            guard.try_guarded_fill(&g.op_a, &pre_envelope),
+            Err(Ok(err_code(GuardError::CollateralDeltaOutOfBounds)))
+        );
+        assert_eq!(gpool.get_positions(&g.op_a), g_before);
+        assert_eq!(gpool.get_positions(&g.borrower), g_borrower_before);
+        assert_eq!(gpool.get_reserve(&g.col_token_id), g_col_res_before);
+        assert_eq!(gpool.get_reserve(&g.debt_token_id), g_debt_res_before);
+        assert_eq!(
+            gpool.get_auction(&AUCTION_TYPE_USER_LIQ, &g.borrower),
+            g_auc_before
+        );
+
+        fn shares(v: i128) -> std::string::String {
+            std::format!("{}.{:07}", v / UNIT, v % UNIT)
+        }
+        std::println!("[executed on pinned pool_v2.0.0.wasm]");
+        std::println!(
+            "  pre-frontrun simulation (block_dif=110, 20%): +{} collateral / +{} debt",
+            shares(sim_c),
+            shares(sim_l)
+        );
+        std::println!(
+            "  guarded fill at block_dif=110, 20%:           +{} collateral / +{} debt",
+            shares(g_c),
+            shares(g_l)
+        );
+        std::println!(
+            "  competitor fill at block_dif=112, 60%:        +{} collateral / +{} debt",
+            shares(comp_c),
+            shares(comp_l)
+        );
+        std::println!(
+            "  unguarded 20% at block_dif=112:               +{} collateral / +{} debt (LANDED)",
+            shares(late_c),
+            shares(late_l)
+        );
+        std::println!(
+            "  loss vs pre-frontrun simulation:              -{} collateral (-67.4%) / -{} debt (-68.0%)",
+            shares(col_loss),
+            shares(debt_loss)
+        );
+        std::println!(
+            "  guarded 20% at block_dif=112:                 REVERT Error(Contract, #5) CollateralDeltaOutOfBounds; operator/borrower/reserves/auction unchanged"
+        );
     }
 
     #[test]
@@ -1501,5 +2061,95 @@ mod tests {
         assert!(after.collateral.get(1).unwrap_or(0) > 0);
         assert!(after.liabilities.get(2).unwrap_or(0) > 0);
         assert!(after.liabilities.get(3).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn guarded_fill_emits_guarded_fill_event_with_expected_fields() {
+        // Verify that a successful guarded_fill emits exactly one GuardedFillEvent
+        // from the guard contract with the expected operator, pool, borrower,
+        // auction_block, and fill_percent. Filter events by contract so that
+        // nested pool/token events do not interfere.
+        let f = setup_fixture(200);
+        let guard = BlendLiquidationFillGuardClient::new(&f.env, &f.guard_id);
+
+        let envelope = FillEnvelope {
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            expected_auction_block: f.auction_block,
+            max_ledger: f.auction_block + 200,
+            fill_percent: 50,
+            collateral_bounds: map![
+                &f.env,
+                (
+                    0u32,
+                    DeltaBound {
+                        min: 450_0000000,
+                        max: 550_0000000
+                    }
+                )
+            ],
+            liability_bounds: map![
+                &f.env,
+                (
+                    1u32,
+                    DeltaBound {
+                        min: 0,
+                        max: 300_0000000
+                    }
+                )
+            ],
+        };
+
+        let reqs = vec![
+            &f.env,
+            blend_pool::Request {
+                request_type: REQUEST_TYPE_FILL_USER_LIQ,
+                address: f.borrower.clone(),
+                amount: 50,
+            },
+        ];
+
+        let _ = guard
+            .mock_auths(&[MockAuth {
+                address: &f.op_a,
+                invoke: &MockAuthInvoke {
+                    contract: &f.guard_id,
+                    fn_name: "guarded_fill",
+                    args: (&f.op_a, &envelope).into_val(&f.env),
+                    sub_invokes: &[MockAuthInvoke {
+                        contract: &f.pool_id,
+                        fn_name: "submit",
+                        args: (&f.op_a, &f.op_a, &f.op_a, &reqs).into_val(&f.env),
+                        sub_invokes: &[],
+                    }],
+                },
+            }])
+            .guarded_fill(&f.op_a, &envelope);
+
+        // Filter events to only those emitted by the guard contract.
+        // env.events().all() returns a ContractEvents struct. We use filter_by_contract
+        // to isolate events from the guard contract, then inspect the underlying XDR events.
+        let all_events = f.env.events().all();
+        let guard_events = all_events.filter_by_contract(&f.guard_id);
+
+        // Get the underlying XDR events as a slice.
+        let xdr_events = guard_events.events();
+
+        // Assert exactly one event was emitted by the guard contract.
+        assert_eq!(
+            xdr_events.len(),
+            1,
+            "guarded_fill must emit exactly one event from the guard contract"
+        );
+
+        let expected_event = GuardedFillEvent {
+            operator: f.op_a.clone(),
+            pool: f.pool_id.clone(),
+            borrower: f.borrower.clone(),
+            auction_block: f.auction_block,
+            fill_percent: 50,
+        }
+        .to_xdr(&f.env, &f.guard_id);
+        assert_eq!(xdr_events[0], expected_event);
     }
 }
