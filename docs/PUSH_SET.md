@@ -8,7 +8,8 @@ The original private-to-public copy procedure and historical removal list remain
 [original PUSH_SET record](https://github.com/davissantos1/blend-liquidation-fill-guard/blob/8047642a4ac8c2eb10aac90784a26dc7e465a1bc/docs/PUSH_SET.md).
 
 The present documentation-only revision reorganizes the two READMEs and adds four categorized Markdown
-documents, with no change to code, lockfiles, scripts, pinned WASM fixtures, deployment evidence,
+documents, repairs cross-references in the submission and demo scripts, and restores the read-only
+WASM fetch recipe; no change to code, lockfiles, scripts, pinned WASM fixtures, deployment evidence,
 or historical test outputs. The current manifest covers 65 files, plus itself. It includes the new
 documents and updated documentation hashes. The rebuild manifest remains unchanged.
 

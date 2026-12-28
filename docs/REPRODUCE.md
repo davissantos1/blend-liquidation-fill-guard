@@ -62,8 +62,23 @@ After the build:
 sha256sum target/wasm32v1-none/release/blend_fill_guard.wasm
 ```
 
-Expected digest is the 6,664-byte release listed above. Verify the deployed source on the
-[Testnet deployment record](testnet/redeploy-20261226T022757Z.I8sgur.md) and explorer; Testnet can reset.
+Expected digest is the 6,664-byte release listed above. To independently compare the deployed
+WASM while the Testnet instance exists, fetch it read-only and compare the bytes:
+
+```bash
+(
+  set -e
+  FETCHED="$(mktemp)"
+  trap 'rm -f "$FETCHED"' EXIT
+  stellar contract fetch --id CCEP4QHTXW6VVREPGVTNJDQXMUIHPCYLIUAXOTW4GWB5V6B3DMPRGJYJ \
+    --network testnet > "$FETCHED"
+  printf '%s  %s\n' 998dc91b3731e2ef9d390263a8e5638aefd39993e204f9d66d3d436618a894cd "$FETCHED" | sha256sum --strict -c -
+  cmp target/wasm32v1-none/release/blend_fill_guard.wasm "$FETCHED"
+)
+```
+
+The expected SHA-256 is `998dc91b3731e2ef9d390263a8e5638aefd39993e204f9d66d3d436618a894cd`.
+This is a reproduction command, not a new network measurement. See the [Stellar CLI manual](https://developers.stellar.org/docs/tools/cli/stellar-cli#stellar-contract-fetch) and [Testnet deployment record](testnet/redeploy-20261226T022757Z.I8sgur.md); Testnet can reset.
 
 ## Testnet read-only simulation
 

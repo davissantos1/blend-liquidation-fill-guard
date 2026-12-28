@@ -25,7 +25,7 @@ protocol reverts that.
 ## What the contract does
 
 `BlendLiquidationFillGuard::guarded_fill(operator, envelope)` executes inside one atomic
-Soroban invocation (`README.md` §On-Chain Invariant):
+Soroban invocation ([On-Chain Invariant](docs/ARCHITECTURE.md#on-chain-invariant)):
 
 1. `operator.require_auth()`, propagated into the nested `pool.submit`.
 2. Pre-call validation: `1 <= fill_percent <= 100`; `ledger.sequence() <= max_ledger`;
@@ -51,7 +51,7 @@ pool migration; private submission is an out-of-band channel that asserts nothin
 resulting position deltas; and forking the pool replaces its liquidity to gain one check. The
 narrow contribution is the atomic per-reserve share-delta envelope around the existing
 permissionless `submit(FillUserLiquidationAuction)` call — no Blend upgrade, no migration, any
-keeper, on trusted Blend V2 pools compatible with the pinned release (not proven for every deployment). `README.md` §Why this is new carries the full comparison and states
+keeper, on trusted Blend V2 pools compatible with the pinned release (not proven for every deployment). [Why this is new](docs/ARCHITECTURE.md#why-this-is-new--and-what-it-is-not) carries the full comparison and states
 that it is not an exhaustive ecosystem search.
 
 ## Historical deployment (Stellar Testnet, 2026-12-15)
@@ -117,7 +117,7 @@ what the judges count.
 | Working product (30) | It works against a pool running the official Blend V2 WASM | Two successful TXs: [`39ee23c6…`](https://stellar.expert/explorer/testnet/tx/39ee23c643b260b498ea5010e5d93344228d9aca0db28f592242ecbde5901fa1) (guarded fill) and [`0a27364b…`](https://stellar.expert/explorer/testnet/tx/0a27364b18d010ed86457450e0df6e39f4724a631dcdbd15bdae770552d5decd) (competing 60% fill) on a self-deployed pool running the official `pool_v2.0.0.wasm`. The `#5` rejection that followed was an RPC simulation, not a TX | Historical (2026-12-15) TXs on the earlier instance; the rejection is a simulation only |
 | Working product (30) | Guarded vs unguarded, executed | `cargo test --workspace --offline executed_guard_vs_unguarded -- --nocapture` | Done (test VM) |
 | Working product (30) | The patched auctioneer bot fills through the guard on Testnet | `keeper_bot/DEMO_TESTNET.md` | Recorded 2026-12-25 ([record](docs/testnet/demo-20261226T0247Z.md)): guarded bot fill [`a31cdada…`](https://stellar.expert/explorer/testnet/tx/a31cdadfac0a13131829da5eff3ea0690784b076a346c3a6568ab16f67ce3337) and competing 50% `pool.submit` [`36377ced…`](https://stellar.expert/explorer/testnet/tx/36377cedb3afec18a5bde11f3d50f6c1a2f98e15272bf925a243fa8690e11d7a); the stale envelope then simulated to `Error(Contract, #5)`. Limit: one auction on our own pool; the competitor was a CLI `pool.submit`, not a second running bot |
-| Innovation (25) | An atomic share-delta envelope around Blend V2's permissionless liquidation `submit`, with no protocol upgrade or pool migration | `README.md` §Why this is new (alternatives compared); `docs/blend_source_crosscheck_2026-12-14.md` (upstream `fill()` has no such check at the pinned tag) | Done; the pattern itself is standard slippage protection |
+| Innovation (25) | An atomic share-delta envelope around Blend V2's permissionless liquidation `submit`, with no protocol upgrade or pool migration | [Why this is new](docs/ARCHITECTURE.md#why-this-is-new--and-what-it-is-not) (alternatives compared); `docs/blend_source_crosscheck_2026-12-14.md` (upstream `fill()` has no such check at the pinned tag) | Done; the pattern itself is standard slippage protection |
 | Market fit (25) | Keepers could adopt it inside the bot Blend publishes | `cd keeper_bot && bash scripts/apply_patch.sh /tmp/fillguard-bot-$(date +%s)` (a path that does not exist yet; bot suite plus guard routes, mocked RPC) | Candidate integration: tested offline, plus the one Testnet run above |
 | Market fit (25) | The guard applies to the pool that holds Blend's liquidity today | Fixed v2.1 (`CBAKAZUE…`): the owner reported that the Blend app showed about US$94M supplied and US$12.5M borrowed on 2026-12-23. Its executable WASM, read with a read-only `getLedgerEntries` call at ledger `66153232` (2026-12-23, 20:25 UTC), has the full `sha256=a41fc53d6753b6c04eb15b021c55052366a4c8e0e21bc72700f461264ec1350e` of the pinned `pool_v2.0.0.wasm` that the 19 tests run against; the owner checked the same full hash on stellar.expert that day | App figures are an owner-reported observation, not independently verified and not proof of market fit; the hash match proves code identity only, not a test against real state, parameters or adoption |
 | Market fit (25) | How often fillers compete on mainnet | `docs/census_2026-12-23.md`, `docs/census_2026-12-23_v2_1.md` (ledgers `66032441..66152800`, about one week) | Run 2026-12-23. 0 auctions on the four V2 pools (shown on ice or frozen in the Blend app, as reported by the owner); 1 on Fixed v2.1, filled by a single filler. **No auction with two or more fillers, so contention is not shown**; one week neither proves nor rules it out |

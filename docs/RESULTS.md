@@ -106,7 +106,7 @@ What this repository does **not** claim:
   full (read-only `getLedgerEntries`, ledger `66153232`, 2026-12-23). That shows code identity, not a test
   of the guard against the pool's real state, parameters or adoption.
 - **Trust model.** The threat is a racing keeper, not a Byzantine pool; the guard trusts the pool it calls.
-- The auctioneer bot's own code predates the hackathon window. Of the bot, only our changes in
+- Submitted work was built during **Stellar Hacks: Full Orbit** (2026-12-14 16:00 UTC to 2026-12-29 20:00 UTC). The auctioneer bot's own code predates that window. Of the bot, only our changes in
   `keeper_bot/` (the client module and the patch) are new; the rest of this repository's hackathon
   work is the contract, CLI and evidence listed above.
 - **Testnet can be reset.** The records above show what the network returned on the dates given;
