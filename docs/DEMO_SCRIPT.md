@@ -24,7 +24,7 @@ Two shapes are possible:
 |---|---|---|
 | 0:00–0:10 | `README.md` top: problem paragraph | "Blend V2's liquidation `fill()` takes only a percentage. It has no expected auction block and no collateral or liability limits." |
 | 0:10–0:25 | The one-line failure mode | "If a competing keeper fills part of the auction first, the unchanged transaction still lands — against a smaller lot, at a different collateral/liability mix." |
-| 0:25–0:40 | `README.md` §On-Chain Invariant | "The guard wraps the same permissionless `submit` in one atomic call and checks per-reserve share deltas, the auction block and supply invariance." |
+| 0:25–0:40 | [On-Chain Invariant](ARCHITECTURE.md#on-chain-invariant) | "The guard wraps the same permissionless `submit` in one atomic call and checks per-reserve share deltas, the auction block and supply invariance." |
 | 0:40–0:55 | `cargo test --workspace --offline` → `19 passed` | "Nineteen offline invariant tests, including the `block_dif` 0..=401 matrix, multi-reserve dust, the auction-block mismatch revert and the executed guarded-versus-unguarded replay." |
 | 0:55–1:10 | `cargo test --workspace --offline executed_guard_vs_unguarded -- --nocapture` | "Executed on the pinned pool WASM: the unguarded fill lands with 67.4% less collateral; the guarded one reverts with error 5." |
 | 1:10–1:20 | `python3 scripts/mutation_check.py` → `19/19 killed` | "Nineteen mutants, each killed by a named test; the source hash is restored and verified." |
@@ -39,7 +39,7 @@ writes state or spends a fee. No private key is used: `--source` is a funded Tes
 address.
 
 ```bash
-# 1. Offline suite (needs a populated Cargo cache; see README §Build)
+# 1. Offline suite (needs a populated Cargo cache; see docs/REPRODUCE.md §Build and verify locally)
 stellar contract build
 cargo test --workspace --offline            # 19 passed
 cargo test --workspace --offline executed_guard_vs_unguarded -- --nocapture
@@ -103,7 +103,7 @@ instead; the three TX links and the documented rejection error lines above are t
 
 Record the terminal and browser only, in this order:
 
-1. `README.md` §Problem and §Why this is new (scroll).
+1. [Problem](ARCHITECTURE.md#problem) and [Why this is new](ARCHITECTURE.md#why-this-is-new--and-what-it-is-not) (scroll).
 2. `stellar contract build`, `cargo test --workspace --offline` (19 passed), the
    `executed_guard_vs_unguarded -- --nocapture` table, and `python3 scripts/mutation_check.py`.
 3. `TESTNET_DEPLOYMENT.md` §Live test scenario, with the three Stellar Expert tabs open.
